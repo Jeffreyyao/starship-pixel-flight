@@ -39,7 +39,9 @@ export function shape() {
     // bound(cx, cy, cz, r): bounding sphere for the primitives added next.
     // Far-away props are skipped without being evaluated; bound() clears it.
     bound(cx, cy, cz, r) { bound = cx === undefined ? null : [cx, cy, cz, r]; return api; },
-    add(f, mat = 0, k = 0) { adds.push({ f, mat, k, b: bound }); return api; },
+    // split(x, y, z) -> 0..255 cuts the primitive into sub-members (a column
+    // into panel-length sections), so it breaks at those joints
+    add(f, mat = 0, k = 0, split = null) { adds.push({ f, mat, k, b: bound, split, id: adds.length * 256 }); return api; },
     sub(f, mat = 0) { subs.push({ f, mat, b: bound }); return api; },
     dist(x, y, z) {
       let d = 1e9;
@@ -56,26 +58,39 @@ export function shape() {
       }
       return d;
     },
-    mat(x, y, z) {
-      let best = 1e9, m = 0;
-      for (const a of adds) {
+    // the added primitive the surface at the point belongs to, and its distance
+    nearest(x, y, z) {
+      let best = 1e9, id = 0;
+      for (let i = 0; i < adds.length; i++) {
+        const a = adds[i];
         if (a.b && far(a.b, x, y, z) > best) continue;
         const d = a.f(x, y, z);
-        if (d < best) { best = d; m = a.mat; }
+        if (d < best) { best = d; id = i; }
       }
+      return [id, best];
+    },
+    mat(x, y, z) {
+      const [id, best] = api.nearest(x, y, z);
       for (const s of subs) {
         if (s.b && far(s.b, x, y, z) > 0.05) continue;
         if (-s.f(x, y, z) > best - 1e-3) return s.mat;
       }
-      return m;
+      return adds.length ? adds[id].mat : 0;
+    },
+    // the member the surface at the point is part of: primitive * 256 + sub-member
+    member(x, y, z) {
+      const a = adds[api.nearest(x, y, z)[0]];
+      if (!a) return 0;
+      return a.id + (a.split ? Math.max(0, Math.min(255, a.split(x, y, z) | 0)) : 0);
     },
   };
   return api;
 }
 
 // Sample the zero level set on a grid of spacing h inside box [min,max].
-// Returns surfels: p (xyz), n (xyz), ao, mat.
-export function sampleSurface(sh, min, max, h) {
+// Returns surfels: p (xyz), n (xyz), ao, mat, and with members also the
+// member key each surfel belongs to (see shape().member).
+export function sampleSurface(sh, min, max, h, members = false) {
   const out = { p: [], n: [], ao: [], mat: [] };
   const B = 4, bh = B * h;
   const e = h * 0.5;
@@ -119,6 +134,7 @@ export function sampleSurface(sh, min, max, h) {
               out.n.push(nx, ny, nz);
               out.ao.push(Math.max(0, 1 - occ / 2.2));
               out.mat.push(sh.mat(x, y, z));
+              if (members) (out.member ??= []).push(sh.member(x, y, z));
             }
       }
   return out;

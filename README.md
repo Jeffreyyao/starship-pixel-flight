@@ -31,7 +31,7 @@ Open the address Vite prints. Requires Node 20.19+ (22.12+ on the 22 line) and a
 
   The planet is scaled down (600 km radius) so an orbit takes about half an hour of game time, and time warp runs automatically on the quiet stretches.
 
-**If you crash into a facility, it breaks too.** The tower, launch mount, chopstick arms, high bay and landing pads shatter around the impact. Whatever stands above the impact point (the tower top, the high bay) topples away from the ship.
+**If you crash into a facility, it breaks the way it is built.** Every structure is made of members, and the ship breaks their joints, not the members. The tower is a steel truss, so the bars around the impact are thrown off whole while the lattice above stays joined, tips over about its far face and only comes apart into bars when it slams into the ground. The launch mount breaks into its ring arcs and legs, the chopsticks into beam sections, the high bay topples as a block and breaks into wall panels and roof slabs, and a pad cracks into wedges. Loose pieces tumble, bounce and roll to a stop.
 
 **Cadet** gives more fuel, calm air and softer touchdown limits. **Pilot** has tight fuel, gusty wind and real limits, and scores ×1.5. Your best score for each mission is kept in the browser.
 
@@ -59,6 +59,7 @@ src/
   main.js        renderer, effects (plume, plasma, steam, explosions), camera, game loop
   physics.js     flight model, missions, difficulty, collisions, scoring (no three.js)
   orbit.js       the orbital flight: launch, staging, orbit, deorbit, reentry, hand-off
+  shatter.js     facilities breaking into their members on a crash: rigid bodies, no three.js
   ui.js          menu, telemetry, side radar, hints, result card
   touch.js       on-screen buttons for phones and tablets
   model.js       Starship, Super Heavy, the tower and arms, pads, high bay, ground, as SDF shapes
@@ -72,6 +73,7 @@ src/
 tools/
   tune.mjs       flies the catch and the hop with a keyboard-only autopilot
   tune-orbit.mjs flies the orbital flight up to the hand-off
+  tune-shatter.mjs flies into each facility and reports how it breaks
 ```
 
 - **Models are built in the browser.** Each part is a set of signed-distance shapes. The sampler turns its surface into flat splats ("surfels") a couple of centimetres apart, and each moving part (ship, four flaps, legs, both arms) sits in its own three.js group.
@@ -79,7 +81,7 @@ tools/
 - **Day and night.** Every colour ramp has a night and a day version, and the shaders pick one with a single value, so switching is instant. The pixel pass swaps the palette and draws the sky as a dithered gradient worked out from each pixel's view direction. It costs nothing and doesn't get in the way of the outlines. `?time=day` forces daytime.
 - **Ground and sea.** Wind-rippled dunes with scrub, kept flat along the flight line and under buildings. A wet-sand band with water running up the beach. The sea grades from shallows to deep water, with breakers, a surf line and a glitter path towards the moon or sun.
 - **Space.** Above 6 km the view switches to the planet, drawn as splats lit by the sun: oceans with a glint, land, deserts, ice, city lights on the night side and a warm band at sunset, under a cloud shell and an atmosphere glow at the limb. The ship is drawn far larger than the planet's scale, as space games usually do.
-- **Shattering.** Each facility has a shader that, after a crash, rotates what stands above the impact down onto the ground and throws the pieces near it outward under gravity.
+- **Breaking up.** Each facility is sampled into surfels that know their member: a column section, a lattice bar, a mount leg, a wall panel. On a crash the CPU simulates the members as rigid bodies (`src/shatter.js`): the joints near the impact give way and throw their bars clear, whatever stands above tips over as one piece until the crushed joint lets go, then falls and breaks apart on landing. A loose member is a handful of points on its surface, moved as particles and pulled back onto its best-fitting rigid shape each step, so bars tumble and come to rest on the ground. Each frame the members' positions and rotations go to the GPU in a small table and a shader poses every surfel by its member.
 - **The pixel pass** draws the splats as hard discs at twice the art resolution. Each 2×2 block becomes one pixel, which takes the palette colour most of its samples chose, and silhouette pixels get a darker outline.
 - **The physics is planar and pure.** It covers gravity, drag across and along the hull (a belly-flop falls at about 85 m/s and tilting it glides), thrust up to 2 g (hover at about 50%), a 40% minimum throttle, wind gusts and fuel.
 
@@ -96,6 +98,12 @@ node tools/tune-orbit.mjs
 ```
 
 Does the same for the orbital flight, cleanly and sloppily (0.3 s reactions and a wobbly gravity turn), and reports how close to Starbase each run hands over. The numbers are at the top of `src/orbit.js`.
+
+```bash
+node tools/tune-shatter.mjs
+```
+
+Flies into the tower from both sides and at three heights, onto the launch mount, into the chopsticks, the high bay and a pad, and reports what gives way at each impact, when the toppling part lets go and lands, when everything has come to rest and how far the pieces travelled. Every run should end at rest. The hits' parameters are the `SHATTER` table in `src/main.js`.
 
 ## Credits
 

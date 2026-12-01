@@ -16,6 +16,7 @@ import { newOrbitGame, step as orbitStep, altOf, elements, guidePitch, reentryPi
 import { buildEarth, EARTH_R, KM } from "./earth.js";
 import { flightState, T_CATCH, T_END, T_IGNITE, smooth, lerp } from "./flight.js";
 import { MISSIONS, DIFFICULTY, newGame, step as physicsStep, shipPoints, stoppingDistance, U } from "./physics.js";
+import { newShatter, stepShatter, shatterTransforms } from "./shatter.js";
 import { createUI } from "./ui.js";
 import { createTouchControls, isTouchDevice } from "./touch.js";
 import { hexToRgb, mulberry32 } from "./engine/noise.js";
@@ -381,39 +382,37 @@ const boosterPlumeFx = () =>
     if (keep < 0.5) ${g}.scales = vec3(0.0);
   }`);
 
-// A facility shattering where the ship hit it: what stands above the impact
-// leans over and falls away from the ship; pieces near the impact are blown
-// out, fall and settle as rubble. One per facility mesh, in its own space:
-//   C impact point; A (age, blast radius, topple direction, topple radius);
-//   K the axis the upper part stands on (x, z)
-function makeShatter() {
-  const C = dyno.dynoVec3(new THREE.Vector3()), A = dyno.dynoVec4(new THREE.Vector4(-1, 1, 1, 0)), K = dyno.dynoVec2(new THREE.Vector2());
+// A facility breaking where the ship hit it. Every surfel knows the member
+// (column section, brace, slab) it belongs to, and each member has one rigid
+// transform, which the CPU simulates as the structure breaks up
+// (src/shatter.js): the joints near the impact give way, what stands above
+// tips over and comes apart when it lands, and the members tumble to rest.
+// Two tables per facility mesh, in its own space: one row per splat (member,
+// and the member's rest centre xyz) and, per member, two texels in a column
+// (where that centre is now; the rotation xyzw).
+const MEMBER_W = 1024; // splats per row of the splat table
+function makeShatter(def) {
+  // (a fresh DataTexture is only uploaded once it has been flagged)
+  const table = (data, w, h) => { const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.FloatType); t.internalFormat = "RGBA32F"; t.needsUpdate = true; return t; };
+  const rows = Math.ceil(def.count / MEMBER_W), splats = new Float32Array(MEMBER_W * rows * 4); // padded to whole rows, or the upload is rejected
+  for (let i = 0; i < def.count; i++) splats.set([def.member[i], ...def.members[def.member[i]].c], i * 4);
+  const perSplat = table(splats, MEMBER_W, rows), members = table(new Float32Array(def.members.length * 8), 2, def.members.length);
+  const on = dyno.dynoFloat(-1);
   const mod = fx((i, g) => `{
-    float age = ${i.sA}.x;
-    if (age >= 0.0) {
-      vec3 p0 = ${g}.center, p = p0, c = ${i.sC};
-      vec4 r = ss_hash41(float(${g}.index) + 17.0);
-      bool moved = false;
-      if (${i.sA}.w > 0.0 && p.y > c.y - 0.04 && length(p.xz - ${i.sK}) < ${i.sA}.w) {
-        float ang = ${i.sA}.z * min(1.52, 0.32 * age * age);
-        float qy = p.y - c.y, qz = p.z - c.z, cs = cos(ang), sn = sin(ang);
-        p.y = c.y + qy * cs - qz * sn;
-        p.z = c.z + qy * sn + qz * cs;
-        moved = true;
-      }
-      float d = length(p0 - c), near = 1.0 - smoothstep(${i.sA}.y * 0.35, ${i.sA}.y, d);
-      if (r.w < near * 0.9) {
-        float tau = max(0.0, age - d * 0.06);
-        vec3 dir = normalize(p0 - c + (r.xyz - 0.5) * 0.9 + vec3(0.0, 0.5, 0.0));
-        p += dir * (1.2 + 2.6 * r.x) * near * tau;
-        p.y -= 2.2 * tau * tau;
-        moved = true;
-      }
-      if (moved) p.y = max(p.y, 0.015 + 0.04 * r.y); // debris comes to rest on the ground
-      ${g}.center = p;
+    if (${i.sOn} >= 0.0) {
+      ivec2 s = ivec2(int(${g}.index) % ${MEMBER_W}, int(${g}.index) / ${MEMBER_W});
+      vec4 a = texelFetch(${i.sS}, s, 0), q = texelFetch(${i.sM}, ivec2(1, int(a.x)), 0);
+      ${g}.center = texelFetch(${i.sM}, ivec2(0, int(a.x)), 0).xyz + quatVec(q, ${g}.center - a.yzw);
+      ${g}.quaternion = quatQuat(q, ${g}.quaternion);
     }
-  }`, { sC: ["vec3", C], sA: ["vec4", A], sK: ["vec2", K] });
-  return { mod, C: C.value, A: A.value, K: K.value };
+  }`, { sOn: ["float", on], sS: ["sampler2D", dyno.dynoSampler2D(perSplat)], sM: ["sampler2D", dyno.dynoSampler2D(members)] });
+  return { mod, on, perSplat, members, data: members.image.data, def };
+}
+// back to how it was built: every member where it started
+function resetShatter(sh) {
+  sh.on.value = -1;
+  sh.def.members.forEach((m, k) => { sh.data.set([m.c[0], m.c[1], m.c[2], 1, 0, 0, 0, 1], k * 8); });
+  sh.members.needsUpdate = true;
 }
 
 // ---------------------------------------------------------------- build
@@ -460,9 +459,10 @@ function pointMesh(n, put, modifier, opts = {}) {
 const halo = (list, p, r, col) => { for (const [k, a] of [[1, 0.31], [0.55, 0.38], [0.28, 0.5]]) list.push({ p, s: r * k, c: col, a }); };
 
 const groups = {};
+const partDefs = {};
 const meshes = [];
 const beams = {};
-let skyGroup, nightSky, daySky, siteGroup, spaceGroup, armRig, armInner;
+let skyGroup, nightSky, daySky, siteGroup, spaceGroup;
 const shatters = {};
 let total = 0;
 function addPart(def, parentObj) {
@@ -470,6 +470,7 @@ function addPart(def, parentObj) {
   group.position.fromArray(def.pos);
   (def.parent ? groups[def.parent] : parentObj).add(group);
   groups[def.name] = group;
+  partDefs[def.name] = def;
   const mesh = surfelMesh(def);
   group.add(mesh);
   meshes.push(mesh);
@@ -490,18 +491,13 @@ function build() {
   groups.booster.add(bplume);
   meshes.push(bplume);
   for (const d of buildSite()) addPart(d, scene);
-  // the arms hang from a pivot, so they can fall with the tower
-  armRig = new THREE.Group();
-  armInner = new THREE.Group();
-  armRig.add(armInner);
-  scene.add(armRig);
-  armInner.add(groups.armL, groups.armR);
-  // every facility can shatter where the ship hits it
+  // every facility can break where the ship hits it
   for (const name of ["tower", "armL", "armR", "bay", "padA", "padB"]) {
-    const mesh = groups[name].children[0], sh = makeShatter();
-    mesh.objectModifier = sh.mod;
-    mesh.updateGenerator();
+    const sh = makeShatter(partDefs[name]);
+    groups[name].children[0].objectModifier = sh.mod;
+    groups[name].children[0].updateGenerator();
     shatters[name] = { ...sh, group: groups[name] };
+    resetShatter(shatters[name]);
   }
   const ground = buildGround();
   const gmesh = surfelMesh(ground);
@@ -855,53 +851,70 @@ function coach(g) {
 }
 
 // ---------------------------------------------------------------- shattering
-// which meshes break for each kind of hit, how far the blast reaches, and
-// whether (and around which axis) the part above the impact topples
+// which meshes break for each kind of hit; how far the blast reaches (whose
+// joints give way at once) and how hard it throws; and whether the part above
+// the impact topples: the axis (x, z) it stands on, how far around it counts,
+// the structure's half depth, which it tips over, and how hard the landing
+// throws its members (concrete panels do not bounce like steel bars)
 const SHATTER = {
-  tower: { parts: ["tower", "armL", "armR"], blast: 1.3, topple: 0.45, axis: [0, 0] },
-  mount: { parts: ["tower"], blast: 0.9, topple: 0, axis: [0, CATCH[2]] },
-  arms: { parts: ["armL", "armR"], blast: 0.6, topple: 0, axis: [0, 0] },
-  bay: { parts: ["bay"], blast: 1.5, topple: 1.0, axis: [0, BUILDING.z] },
-  padA: { parts: ["padA"], blast: 0.7, topple: 0, axis: [0, PAD_A] },
-  padB: { parts: ["padB"], blast: 0.7, topple: 0, axis: [0, PAD_B] },
+  tower: { parts: ["tower", "armL", "armR"], blast: 1.3, speed: 1, topple: 0.55, axis: [0, 0], hinge: 0.2 },
+  mount: { parts: ["tower"], blast: 0.6, speed: 0.6, axis: [0, CATCH[2]], hinge: 0.2 },
+  arms: { parts: ["armL", "armR"], blast: 0.6, speed: 0.5, axis: [0, 0], hinge: 0 },
+  bay: { parts: ["bay"], blast: 0.9, speed: 0.5, topple: 1.0, axis: [0, BUILDING.z], hinge: BUILDING.hz, shock: 0.35 },
+  padA: { parts: ["padA"], blast: 0.7, speed: 0.5, axis: [0, PAD_A], hinge: 0 },
+  padB: { parts: ["padB"], blast: 0.7, speed: 0.5, axis: [0, PAD_B], hinge: 0 },
 };
-let armTopple = null;
-function shatterFacility(hit, P, shipZ) {
+let debris = null, armFreeze = false;
+const qG = new THREE.Quaternion(), qW = new THREE.Quaternion(), pW = new THREE.Vector3();
+// the ship hit a facility at P (world) with velocity shipV (scene units/s)
+function shatterFacility(hit, P, shipZ, shipV) {
   const def = SHATTER[hit];
   if (!def) return;
-  const dir = shipZ > def.axis[1] ? -1 : 1; // falls away from the ship
   scene.updateMatrixWorld(true);
+  // the members of every mesh that breaks, in world space
+  const parts = [], members = [];
+  const ride = hit === "tower" && P.y < ARM_Y; // the chopsticks ride down with the tower
+  if (def.parts.some((n) => n.startsWith("arm"))) armFreeze = true; // and stay where they broke
   for (const name of def.parts) {
-    const sh = shatters[name];
-    sh.C.copy(sh.group.worldToLocal(P.clone()));
-    sh.A.set(0, def.blast, dir, name.startsWith("arm") ? 0 : def.topple);
-    sh.K.set(def.axis[0], def.axis[1]);
+    const sh = shatters[name], world = sh.group.matrixWorld;
+    parts.push({ sh, local: new THREE.Matrix4().copy(world).invert(), count: sh.def.members.length, base: members.length });
+    for (const m of sh.def.members) members.push({ c: pW.fromArray(m.c).applyMatrix4(world).toArray(), pts: m.pts.map((p) => pW.fromArray(p).applyMatrix4(world).toArray()), ride: ride && name.startsWith("arm") });
   }
-  // the arms ride down with the tower when it breaks below them
-  if (hit === "tower" && P.y < ARM_Y) {
-    armTopple = { age: 0, dir };
-    armRig.position.set(0, P.y, P.z);
-    armInner.position.set(0, -P.y, -P.z);
+  debris = { sim: newShatter(members, { p: P.toArray(), v: shipV, blast: def.blast, speed: def.speed, topple: def.topple || 0, axis: def.axis, hinge: def.hinge, shock: def.shock, dir: shipZ > def.axis[1] ? -1 : 1 }), parts };
+  for (const { sh } of parts) sh.on.value = 1;
+  uploadDebris();
+}
+// the members' transforms, back into each mesh's own space and up to the GPU
+function uploadDebris() {
+  const x = shatterTransforms(debris.sim);
+  for (const { sh, local, count, base } of debris.parts) {
+    qG.setFromRotationMatrix(local);
+    for (let m = 0; m < count; m++) {
+      const o = (base + m) * 7, e = m * 8;
+      pW.set(x[o], x[o + 1], x[o + 2]).applyMatrix4(local);
+      qW.set(x[o + 3], x[o + 4], x[o + 5], x[o + 6]).premultiply(qG);
+      sh.data.set([pW.x, pW.y, pW.z, 1, qW.x, qW.y, qW.z, qW.w], e);
+    }
+    sh.members.needsUpdate = true;
   }
 }
 function updateShatter(dt) {
-  for (const sh of Object.values(shatters)) if (sh.A.x >= 0) sh.A.x += dt;
-  if (armTopple) { armTopple.age += dt; armRig.rotation.x = armTopple.dir * Math.min(1.52, 0.32 * armTopple.age * armTopple.age); }
+  if (!debris || !debris.sim.active) return;
+  stepShatter(debris.sim, dt);
+  uploadDebris();
 }
 function resetFacilities() {
-  for (const sh of Object.values(shatters)) sh.A.x = -1;
-  armTopple = null;
-  armRig.position.set(0, 0, 0);
-  armRig.rotation.set(0, 0, 0);
-  armInner.position.set(0, 0, 0);
+  debris = null;
+  armFreeze = false;
+  for (const sh of Object.values(shatters)) resetShatter(sh);
 }
 // a crash: fireball at the impact, the ship gone, the facility (if any) breaks
-function crashFx(P, hit, shipZ) {
+function crashFx(P, hit, shipZ, shipV = [0, 0, 0]) {
   cam.shake = 0.3;
   uAux.value.z = 0;
   uBoom.value.copy(P);
   groups.root.visible = false;
-  if (hit) shatterFacility(hit, P, shipZ);
+  if (hit) shatterFacility(hit, P, shipZ, shipV);
 }
 
 // ---------------------------------------------------------------- orbital mission
@@ -1263,7 +1276,7 @@ function frameGame(dt, now, draw = true) {
       acc -= DT;
       if (was === "flying" && g.status !== "flying") {
         endTimer = g.status === "crashed" ? 2.2 : 1.8;
-        if (g.status === "crashed") crashFx(new THREE.Vector3(0, Math.max(0.05, g.boomAt[1] / U), g.boomAt[0] / U), g.hit, g.z / U);
+        if (g.status === "crashed") crashFx(new THREE.Vector3(0, Math.max(0.05, g.boomAt[1] / U), g.boomAt[0] / U), g.hit, g.z / U, [0, g.vy / U, g.vz / U]);
         if (g.status === "caught") { caughtAt = now; ui.toast("CAUGHT!"); }
         if (g.status === "caught" && g.missionKey === "orbit") {
           // around the world and back into the arms
@@ -1287,7 +1300,8 @@ function frameGame(dt, now, draw = true) {
   const steer = g.w / 30;
   const fwd = lerp(0.22 + 0.3 * steer, 1.25, flapAnim), aft = lerp(0.2 - 0.3 * steer, 1.1, flapAnim);
   setFlaps(fwd, fwd, aft, aft);
-  setArms(g.mission.id === "descent" ? g.arms : 0.85, bounce);
+  // once the chopsticks have broken, they stay where they broke
+  if (!armFreeze) setArms(g.mission.id === "descent" ? g.arms : 0.85, bounce);
 
   scene.updateMatrixWorld(true);
   groups.ship.localToWorld(tmpV.copy(engLocal));
@@ -1408,5 +1422,5 @@ const tick = async (seconds, held = {}) => {
   const g = game;
   return g && { t: +g.t.toFixed(2), z: +g.z.toFixed(1), y: +g.y.toFixed(1), vz: +g.vz.toFixed(1), vy: +g.vy.toFixed(1), pitch: +g.pitch.toFixed(1), thr: +g.thr.toFixed(2), lit: g.lit, fuel: +(g.fuel / g.fuel0).toFixed(2), status: g.status, reason: g.reason };
 };
-window.game = { debug: { groups, uEx, uFx, camera, scene, shatters }, get state() { return game; }, get orbit() { return orb; }, keys, start: startGame, menu: toMenu, get mode() { return mode; }, tick };
+window.game = { debug: { groups, uEx, uFx, uAux, camera, scene, shatters, get debris() { return debris; } }, get state() { return game; }, get orbit() { return orb; }, keys, start: startGame, menu: toMenu, get mode() { return mode; }, tick };
 requestAnimationFrame(frame);

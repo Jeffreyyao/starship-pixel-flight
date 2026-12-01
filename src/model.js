@@ -102,10 +102,19 @@ function flapDetail(m, x, y, z, n) {
 }
 
 // ---- tower, arms, launch mount, tank farm -------------------------------------
+// Every primitive added to a shape is one member when the facility shatters
+// (model.js compileMembers); a split cuts it further where it has real joints.
+// a box centred at c (half sizes half) cut into n[0]×n[1]×n[2] cells
+const grid = (c, half, n) => (x, y, z) => [x, y, z].reduce((id, v, i) => id * n[i] + Math.min(n[i] - 1, Math.max(0, Math.floor(((v - c[i]) / half[i] + 1) * 0.5 * n[i]))), 0);
+// a disc centred at (cx, cz) cut into sectors and an inner disc
+const wedges = (cx, cz, r, n) => (x, y, z) => (Math.hypot(x - cx, z - cz) > r * 0.55 ? n : 0) + Math.min(n - 1, Math.floor(((Math.atan2(z - cz, x - cx) + Math.PI) / (2 * Math.PI)) * n));
+
 function towerShape() {
   const s = shape();
   const w = 0.2, r = 0.011, step = 0.22;
-  for (const [cx, cz] of [[w, w], [-w, w], [w, -w], [-w, -w]]) s.add(box(cx, TOWER_H / 2, cz, 0.026, TOWER_H / 2, 0.026, 0.004), M.tower);
+  // the columns are cut at the bracing levels, one section per panel
+  for (const [cx, cz] of [[w, w], [-w, w], [w, -w], [-w, -w]])
+    s.add(box(cx, TOWER_H / 2, cz, 0.026, TOWER_H / 2, 0.026, 0.004), M.tower, 0, (x, y) => Math.floor((y - 0.12) / step));
   // the lattice is one shape that only looks at the bracing levels next to the
   // point, instead of 120 separate primitives each checked on every sample
   const corners = [[w, w], [-w, w], [-w, -w], [w, -w]];
@@ -120,7 +129,7 @@ function towerShape() {
     }
     levels.push(members);
   }
-  s.add((x, y, z) => {
+  const lattice = (x, y, z) => {
     const ax = Math.max(Math.abs(x), Math.abs(z)) - w;
     if (ax > 0.1 || ax < -0.1) return Math.abs(ax) - 0.02; // far from the faces
     const k = Math.floor((y - 0.12) / step);
@@ -130,7 +139,14 @@ function towerShape() {
       if (L) for (const f of L) { const v = f(x, y, z); if (v < d) d = v; }
     }
     return d;
-  }, M.tower);
+  };
+  // which bar of the lattice a surface point is on (each is its own member)
+  const bar = (x, y, z) => {
+    let best = 1e9, id = 0;
+    levels.forEach((L, k) => L.forEach((f, j) => { const d = f(x, y, z); if (d < best) { best = d; id = k * 8 + j; } }));
+    return id;
+  };
+  s.add(lattice, M.tower, 0, bar);
   // carriage that carries the arms, and the top with its crane and rod
   s.bound(0, ARM_Y, 0, 0.6);
   s.add(box(0, ARM_Y + 0.02, 0, 0.27, 0.13, 0.27, 0.01), M.tower);
@@ -155,7 +171,7 @@ function towerShape() {
   // launch mount (the ship hangs over it) with its legs and deluge plate
   const [mx, , mz] = CATCH;
   s.bound(mx, 0.35, mz, 0.6);
-  s.add(cyl(mx, 0.66, mz, 0.3, 0.045, 0.01), M.tower);
+  s.add(cyl(mx, 0.66, mz, 0.3, 0.045, 0.01), M.tower, 0, wedges(mx, mz, 0.3, 6)); // the ring breaks into arcs
   s.sub(cyl(mx, 0.66, mz, 0.21, 0.1, 0.0), M.dark);
   for (let k = 0; k < 6; k++) {
     const a = (k / 6) * Math.PI * 2 + 0.5;
@@ -178,10 +194,10 @@ function armShape(sx) {
   // hinge at the origin, arm reaches out along +z
   const s = shape();
   const len = 0.8;
-  s.add(box(0, 0, len / 2, 0.035, 0.05, len / 2, 0.008), M.tower);
+  s.add(box(0, 0, len / 2, 0.035, 0.05, len / 2, 0.008), M.tower, 0, (x, y, z) => Math.min(3, Math.floor((z / len) * 4)));
   for (let k = 0; k < 6; k++) s.sub(box(0, 0, 0.1 + k * 0.12, 0.06, 0.028, 0.04, 0.004), M.dark);
   // the catch rail on top, along the inner edge
-  s.add(box(-sx * 0.022, 0.055, len / 2 + 0.06, 0.014, 0.008, len / 2 - 0.06, 0.003), M.rail);
+  s.add(box(-sx * 0.022, 0.055, len / 2 + 0.06, 0.014, 0.008, len / 2 - 0.06, 0.003), M.rail, 0, (x, y, z) => (z < len / 2 ? 0 : 1));
   s.add(cyl(0, 0, 0, 0.05, 0.08, 0.01), M.tower); // hinge drum
   return s;
 }
@@ -219,8 +235,44 @@ function farmShape() {
 }
 
 // ---- sampling -----------------------------------------------------------------
-function sampled(sh, box, h, detailFn) {
-  const s = sampleSurface(sh, box[0], box[1], h);
+// Directions to find a member's outermost surfels in: the points it lands on
+// when it tumbles (the corners, edges and faces of a cube).
+const SUPPORT = [];
+for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) if (x || y || z) SUPPORT.push([x, y, z]);
+
+// The structural members of a facility: its surfels grouped by member key,
+// each with its centre and support points. member[i] is surfel i's index
+// into members.
+function compileMembers(p, keys, n) {
+  const ids = new Map(), member = new Int32Array(n), byMember = [];
+  for (let i = 0; i < n; i++) {
+    let id = ids.get(keys[i]);
+    if (id === undefined) { id = byMember.length; ids.set(keys[i], id); byMember.push([]); }
+    member[i] = id;
+    byMember[id].push(i);
+  }
+  const block = (c) => SUPPORT.map((d) => [c[0] + d[0] * 0.012, c[1] + d[1] * 0.012, c[2] + d[2] * 0.012]);
+  return {
+    member,
+    members: byMember.map((idx) => {
+      const c = [0, 0, 0];
+      for (const i of idx) { c[0] += p[i * 3]; c[1] += p[i * 3 + 1]; c[2] += p[i * 3 + 2]; }
+      for (let k = 0; k < 3; k++) c[k] /= idx.length;
+      if (idx.length < 8) return { c, pts: block(c) }; // too small to show a shape
+      return { c, pts: SUPPORT.map((d) => {
+        let bi = idx[0], bd = -1e9;
+        for (const i of idx) {
+          const dd = (p[i * 3] - c[0]) * d[0] + (p[i * 3 + 1] - c[1]) * d[1] + (p[i * 3 + 2] - c[2]) * d[2];
+          if (dd > bd) { bd = dd; bi = i; }
+        }
+        return [p[bi * 3], p[bi * 3 + 1], p[bi * 3 + 2]];
+      }) };
+    }),
+  };
+}
+
+function sampled(sh, box, h, detailFn, members = false) {
+  const s = sampleSurface(sh, box[0], box[1], h, members);
   const n = s.mat.length, attr = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
     const x = s.p[i * 3], y = s.p[i * 3 + 1], z = s.p[i * 3 + 2];
@@ -230,7 +282,9 @@ function sampled(sh, box, h, detailFn) {
     attr[i * 3 + 1] = Math.max(0, Math.min(1, det));
     attr[i * 3 + 2] = s.ao[i];
   }
-  return { count: n, p: new Float32Array(s.p), n: new Float32Array(s.n), attr, h };
+  const def = { count: n, p: new Float32Array(s.p), n: new Float32Array(s.n), attr, h };
+  if (members) Object.assign(def, compileMembers(def.p, s.member, n));
+  return def;
 }
 
 export function buildShip() {
@@ -312,7 +366,7 @@ function hopShape() {
   const s = shape();
   for (const z of [PAD_A, PAD_B]) {
     s.bound(0, 0, z, PAD_R + 0.2);
-    s.add(cyl(0, PAD_TOP / 2, z, PAD_R, PAD_TOP / 2 + 0.004, 0.01), M.concrete);
+    s.add(cyl(0, PAD_TOP / 2, z, PAD_R, PAD_TOP / 2 + 0.004, 0.01), M.concrete, 0, wedges(0, z, PAD_R, 8)); // the slab cracks into wedges
     for (let k = 0; k < 10; k++) {
       const a = (k / 10) * Math.PI * 2;
       s.add(sphere(Math.cos(a) * (PAD_R - 0.04), PAD_TOP + 0.008, z + Math.sin(a) * (PAD_R - 0.04), 0.017), M.lamp);
@@ -321,8 +375,9 @@ function hopShape() {
   }
   const { z, hz, hx, h } = BUILDING;
   s.bound(0, h / 2, z, h);
-  s.add(box(0, h / 2, z, hx, h / 2, hz, 0.02), M.concrete);
-  s.add(box(0, h + 0.03, z, hx * 0.8, 0.04, hz * 0.8, 0.01), M.tower);
+  // walls in floor-height panels, three columns wide and three bays deep
+  s.add(box(0, h / 2, z, hx, h / 2, hz, 0.02), M.concrete, 0, grid([0, h / 2, z], [hx, h / 2, hz], [3, 5, 3]));
+  s.add(box(0, h + 0.03, z, hx * 0.8, 0.04, hz * 0.8, 0.01), M.tower, 0, grid([0, h + 0.03, z], [hx * 0.8, 0.04, hz * 0.8], [3, 1, 3]));
   s.sub(box(0, h * 0.36, z + hz, hx * 0.55, h * 0.36, 0.02, 0.0), M.dark); // the big door
   for (let k = 0; k < 4; k++) s.add(box(0, h * (0.2 + k * 0.2), z - hz - 0.005, hx * 0.9, 0.012, 0.012, 0.004), M.lamp);
   s.add(sphere(hx * 0.7, h + 0.1, z, 0.025), M.beacon).add(sphere(-hx * 0.7, h + 0.1, z, 0.025), M.beacon);
@@ -342,15 +397,16 @@ function hopDetail(m, x, y, z) {
 }
 
 export function buildSite() {
+  // the facilities the ship can hit carry their members (for the shatter)
   const parts = [
-    { name: "tower", parent: null, pos: [0, 0, 0], ...sampled(towerShape(), [[-0.65, -0.02, -1.0], [0.65, TOWER_H + 0.5, 0.95]], 0.0125, towerDetail) },
+    { name: "tower", parent: null, pos: [0, 0, 0], ...sampled(towerShape(), [[-0.65, -0.02, -1.0], [0.65, TOWER_H + 0.5, 0.95]], 0.0125, towerDetail, true) },
     { name: "farm", parent: null, pos: [0, 0, 0], ...sampled(farmShape(), [[-3.5, -0.02, -3.1], [3.0, 2.65, -0.6]], 0.03, towerDetail) },
   ];
   for (const sx of [-1, 1])
-    parts.push({ name: sx > 0 ? "armR" : "armL", parent: null, pos: [sx * 0.225, ARM_Y, 0.25], sx, ...sampled(armShape(sx), [[-0.08, -0.1, -0.08], [0.08, 0.08, 0.84]], 0.011, towerDetail) });
+    parts.push({ name: sx > 0 ? "armR" : "armL", parent: null, pos: [sx * 0.225, ARM_Y, 0.25], sx, ...sampled(armShape(sx), [[-0.08, -0.1, -0.08], [0.08, 0.08, 0.84]], 0.011, towerDetail, true) });
   const hop = hopShape(), B = BUILDING;
-  for (const z of [PAD_A, PAD_B]) parts.push({ name: z === PAD_A ? "padA" : "padB", parent: null, pos: [0, 0, 0], ...sampled(hop, [[-PAD_R - 0.05, -0.02, z - PAD_R - 0.05], [PAD_R + 0.05, PAD_TOP + 0.04, z + PAD_R + 0.05]], 0.02, hopDetail) });
-  parts.push({ name: "bay", parent: null, pos: [0, 0, 0], ...sampled(hop, [[-B.hx - 0.05, -0.02, B.z - B.hz - 0.05], [B.hx + 0.05, B.h + 0.16, B.z + B.hz + 0.05]], 0.028, hopDetail) });
+  for (const z of [PAD_A, PAD_B]) parts.push({ name: z === PAD_A ? "padA" : "padB", parent: null, pos: [0, 0, 0], ...sampled(hop, [[-PAD_R - 0.05, -0.02, z - PAD_R - 0.05], [PAD_R + 0.05, PAD_TOP + 0.04, z + PAD_R + 0.05]], 0.02, hopDetail, true) });
+  parts.push({ name: "bay", parent: null, pos: [0, 0, 0], ...sampled(hop, [[-B.hx - 0.05, -0.02, B.z - B.hz - 0.05], [B.hx + 0.05, B.h + 0.16, B.z + B.hz + 0.05]], 0.028, hopDetail, true) });
   return parts;
 }
 
