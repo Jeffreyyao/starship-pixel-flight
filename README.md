@@ -2,6 +2,8 @@
 
 Fly Starship yourself, in a browser: steer with the arrow keys or a slide and hold one button to burn. Everything is real 3D, drawn as crisp pixel art: Gaussian splats with a small palette and dark outlines.
 
+![The full rocket lifting off at night](docs/screenshots/liftoff.png)
+
 ## Play
 
 **Online:** https://jeffreyyao.github.io/starship-pixel-flight/
@@ -16,6 +18,15 @@ npm run dev
 Open the address Vite prints. Requires Node 20.19+ (22.12+ on the 22 line) and a browser with WebGL 2.
 
 `npm run build` writes a static site to `dist/` that any web host can serve.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![The booster turns away from Starship above the planet](docs/screenshots/staging.png)<br>Booster and Starship part ways | ![The booster coming down beside the launch tower, engines lit](docs/screenshots/booster-landing.png)<br>Bring the booster down to the tower arms |
+| ![The whole planet seen from orbit](docs/screenshots/orbit.png)<br>Once around the planet | ![Starship glowing pink during reentry](docs/screenshots/reentry.png)<br>The heat shield glows on the way home |
+| ![Starship tilting upright over the coast with its engines lit](docs/screenshots/flip.png)<br>Flip upright and burn | ![Starship held by the tower arms at night](docs/screenshots/catch.png)<br>Starship caught by the tower |
+| ![Starship lifting off in a cloud of fire and dust](docs/screenshots/hop.png)<br>Lift off for the pad to pad hop | ![A fireball as the launch tower breaks apart](docs/screenshots/tower-hit.png)<br>Hit the tower and it comes apart |
 
 ## Missions
 
