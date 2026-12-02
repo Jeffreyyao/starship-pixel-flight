@@ -6,7 +6,7 @@ style.textContent = `
 html, body { margin: 0; height: 100%; background: #060a1a; overflow: hidden; }
 body > canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
 html.ss-play body > canvas { cursor: grab; }
-html.ss-drag body > canvas { cursor: grabbing; }
+html.ss-steer body > canvas { cursor: ew-resize; }
 .ss-load { position: fixed; inset: 0; display: grid; place-items: center; color: #8590ab; font: 12px ui-monospace, Menlo, monospace; letter-spacing: .1em; pointer-events: none; }
 `;
 document.head.appendChild(style);

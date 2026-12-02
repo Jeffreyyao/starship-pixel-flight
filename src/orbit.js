@@ -13,7 +13,7 @@
 // -90 points prograde (belly down), +90 retrograde.
 
 import { TOWER_H, TOWER_HALF, R as SHIP_R, OLM_TOP, OLM_R, CATCH } from "./model.js";
-import { MISSIONS, THR_UP, THR_DOWN, TURN_ACC } from "./physics.js";
+import { MISSIONS, THR_UP, THR_DOWN, steerOf, spinTo } from "./physics.js";
 
 export const PLANET_R = 600; // km
 export const G0 = 0.00981; // km/s²
@@ -28,15 +28,17 @@ export const HANDOFF_ALT = 2.4; // km
 const D2R = Math.PI / 180;
 const wrap = (a) => ((((a + 180) % 360) + 360) % 360) - 180;
 
+// keep: seconds of full thrust the booster saves for its own way home.
+// fuel2: the ship's whole tank; what is left after reentry is what lands it
 export const ORBIT_DIFF = {
-  cadet: { fuel: 1.45, heat: 0.6, window: 30 },
-  pilot: { fuel: 1.32, heat: 1.0, window: 18 },
+  cadet: { keep: 38, fuel2: 290, heat: 0.6, window: 30 },
+  pilot: { keep: 26, fuel2: 265, heat: 1.0, window: 18 },
 };
 
-// thrust (km/s² at 100%) rises as each stage burns off its propellant
+// thrust (km/s² at 100%) rises over a stage's `burn` seconds as it gets lighter
 const STAGES = {
-  1: { fuel: 62, acc0: 1.55, acc1: 3.6, min: 0.4 }, // Super Heavy + Starship
-  2: { fuel: 88, acc0: 1.0, acc1: 2.1, min: 0.4 }, // Starship alone
+  1: { burn: 93, acc0: 1.55, acc1: 3.6, min: 0.4 }, // Super Heavy + Starship
+  2: { burn: 275, acc0: 0.48, acc1: 1.0, min: 0.4 }, // Starship alone
 };
 
 export function newOrbitGame(diffKey) {
@@ -45,14 +47,21 @@ export function newOrbitGame(diffKey) {
   return {
     kind: "orbit", diffKey, d, t: 0,
     u: 0, v: PLANET_R + base, vu: 0, vv: 0,
-    pitch: 0, w: 0, cmd: 0, thr: 0, lit: false, offT: Infinity,
-    stage: 1, fuel1: STAGES[1].fuel * d.fuel, fuel2: STAGES[2].fuel * d.fuel,
-    fuel1_0: STAGES[1].fuel * d.fuel, fuel2_0: STAGES[2].fuel * d.fuel,
+    pitch: 0, w: 0, thr: 0, lit: false, offT: Infinity,
+    stage: 1, fuel1: STAGES[1].burn + d.keep, fuel2: d.fuel2,
+    fuel1_0: STAGES[1].burn + d.keep, fuel2_0: d.fuel2,
     grounded: true, phase: "pad", swept: 0, prevAng: 90, heat: 0, maxAlt: 0, maxQ: 0, passedMaxQ: false,
     inOrbit: false, deorbited: false,
     status: "flying", reason: "", hit: null, boomAt: null, events: [], sep: null,
   };
 }
+
+// landings burn the same tank, but on fewer (booster) or harder-worked (ship)
+// engines: how many seconds of landing burn one second of launch fuel gives
+const BOOSTER_LAND = 1.8, SHIP_LAND = 0.5;
+export const boosterTank = (o) => ({ left: o.fuel1 * BOOSTER_LAND, full: o.fuel1_0 * BOOSTER_LAND });
+export const boosterLeft = (g) => g.fuel / BOOSTER_LAND;
+const shipTank = (o) => ({ left: o.fuel2 * SHIP_LAND, full: o.fuel2_0 * SHIP_LAND });
 
 export const altOf = (o) => Math.hypot(o.u, o.v) - PLANET_R;
 const frame = (u, v) => { const r = Math.hypot(u, v); return { r, ru: u / r, rv: v / r, tu: v / r, tv: -u / r }; };
@@ -110,7 +119,7 @@ export function local(o) {
 }
 
 // warp: how fast game time runs; turning and throttling stay at real-time speed.
-// input, as in physics.js: { burn, drag, left, right }
+// input, as in physics.js: { burn, steer, left, right }
 export function step(o, input, dt, warp = 1) {
   if (o.status !== "flying") return;
   o.t += dt;
@@ -129,45 +138,32 @@ export function step(o, input, dt, warp = 1) {
 
   let thrust = 0;
   if (o.lit) {
-    const used = 1 - o[fuelKey] / (st.fuel * o.d.fuel);
+    const used = Math.min(1, (o[fuelKey + "_0"] - o[fuelKey]) / st.burn);
     thrust = o.thr * G0 * (st.acc0 + (st.acc1 - st.acc0) * used);
     o[fuelKey] -= o.thr * dt;
-    if (o[fuelKey] <= 0) {
-      o[fuelKey] = 0;
-      if (o.stage === 1) {
-        // hot staging: the ship lights as the booster lets go
+    if (o.stage === 1 && o.fuel1 <= o.d.keep) {
+        // hot staging: the ship lights as the booster lets go, with the fuel it needs to get home
         o.stage = 2;
         o.sep = { t: o.t, u: o.u, v: o.v, vu: o.vu, vv: o.vv, pitch: o.pitch };
-        o.thr = Math.max(o.thr, 0.7);
         o.events.push("staging");
-      } else { o.lit = false; o.thr = 0; o.events.push("flameout"); }
-    }
+    } else if (o[fuelKey] <= 0) { o[fuelKey] = 0; o.lit = false; o.thr = 0; o.events.push("flameout"); }
   }
 
-  // attitude: the ship turns towards the tilt asked of it and holds it there,
-  // relative to the horizon (the tilt is free to go all the way round)
-  const maxRate = o.lit ? 24 : 16;
-  const turning = !!input.left || !!input.right || input.drag != null;
-  if (o.grounded) { o.cmd = o.pitch; o.w = 0; } // nothing is asked of it on the pad
+  // attitude: steering turns the ship, letting go stops it where it is (held
+  // relative to the horizon; it is free to go all the way round)
+  const s = o.grounded ? 0 : steerOf(input);
+  if (o.grounded) o.w = 0; // it can't turn on the pad
   else {
-    if (input.drag != null) o.cmd = input.drag;
-    if (input.left) o.cmd += maxRate * real;
-    if (input.right) o.cmd -= maxRate * real;
-    // the nearest way round to a tilt that may have wound past ±180°
-    const err = o.cmd - (o.pitch + 360 * Math.round((o.cmd - o.pitch) / 360));
-    if (Math.abs(err) < 0.1) o.w = 0;
-    else {
-      const want = Math.sign(err) * Math.min(maxRate, Math.sqrt(2 * TURN_ACC * Math.abs(err)));
-      o.w += Math.max(-TURN_ACC * real, Math.min(TURN_ACC * real, want - o.w));
-      o.pitch = wrap(o.pitch + o.w * real);
-    }
+    spinTo(o, -s * (o.lit ? 24 : 16), real);
+    o.pitch = wrap(o.pitch + o.w * real);
   }
+  const turning = Math.abs(o.w) > 0.01;
   // after the deorbit, letting go holds the angle to the airflow (not to the
   // horizon), so the belly stays in the flow as the path bends down
   if (o.deorbited && Math.hypot(o.vu, o.vv) > 0.05) {
     const pg = pro(o.u, o.v, o.vu, o.vv);
     if (turning || o.aoaHold === undefined) o.aoaHold = wrap(o.pitch - pg);
-    else { o.pitch = wrap(pg + o.aoaHold); o.cmd = o.pitch; }
+    else o.pitch = wrap(pg + o.aoaHold);
   }
 
   // on the pad until the engines lift the stack
@@ -230,7 +226,7 @@ export function step(o, input, dt, warp = 1) {
     const onMount = !o.inOrbit && Math.abs(local(o).z - CATCH[2] * 25) < OLM_R * 25 + 6;
     return crash(o, o.inOrbit ? "Came down too steep and too fast" : onMount ? "Fell back onto the launch mount" : "Fell back to the ground", onMount ? "mount" : null);
   }
-  if (o.inOrbit && !o.deorbited && o.swept > 360 + 70) return crash(o, "Missed the deorbit window: burn retrograde (nose left) before you come back round");
+  if (o.inOrbit && !o.deorbited && o.swept > 360 + 70) return crash(o, "Missed the deorbit window: the ship came back round without burning");
   if (o.inOrbit && o.stage === 2 && o.fuel2 <= 0 && !o.deorbited && el.pe > ATMO) return crash(o, "Stranded in orbit: no fuel left to come home");
   if (alt > 4000 || el.ap === Infinity) return crash(o, "Escaped into deep space");
 }
@@ -284,16 +280,50 @@ export function progradePitch(o) {
 }
 // the pitch to hold on reentry: belly into the flow, nose above the path
 export const reentryPitch = (o, aoa = REENTRY_AOA) => wrap(progradePitch(o) + aoa);
-// the ascent guide for a gravity turn: straight up past the tower, a kick
-// over while still slow, then follow the direction of travel down to level
+// the ascent guide: straight up past the tower, then a steady tip-over that
+// only ever goes forward: the booster lofts the stack, and after staging the
+// ship eases down to exactly level (-90) and stays there
+const LOFT = 54, LEVEL_T = 60;
 export function guidePitch(o) {
   const alt = altOf(o);
   if (alt < 0.4) return 0;
-  // apoapsis high enough: nose level for the coast and the circularising burn
-  if (elements(o).ap > 85) return -90;
-  const kick = -24 * Math.min(1, (alt - 0.4) / 2.2);
-  const program = -90 * Math.pow(Math.min(1, (alt - 0.4) / 45), 0.6); // flatter in thin air
-  return Math.max(-90, Math.min(kick, program, progradePitch(o) - 1.5));
+  if (o.stage === 2) {
+    const k = Math.min(1, (o.t - o.sep.t) / LEVEL_T);
+    return o.sep.pitch + (-90 - o.sep.pitch) * Math.sin((k * Math.PI) / 2);
+  }
+  return -90 * Math.pow(Math.min(1, (alt - 0.4) / LOFT), 0.6);
+}
+
+// the computer that flies the whole orbital flight: full throttle to orbit, once
+// round, deorbit burn, belly-first reentry. Returns the input for step().
+export const LIFTOFF_T = 3; // seconds on the pad before the engines light
+export function autopilot(o) {
+  const a = (o.auto ||= { phase: "ascent", err: null, errAt: -1, burn: false, tapAt: 0, pitch: 0 });
+  const lim = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+  const predict = (every) => { if (o.t > a.errAt) { a.errAt = o.t + every; a.err = landingError(o); } };
+  let thr = null; // the throttle wanted, null for engines off
+  if (a.phase === "ascent") {
+    a.pitch = guidePitch(o);
+    if (o.t > LIFTOFF_T) thr = 1;
+    if (o.inOrbit && elements(o).pe > 82) a.phase = "orbit";
+  } else if (a.phase === "orbit") {
+    a.pitch = -90; // nose along the direction of travel
+    if (o.swept > 238) a.phase = "deorbit";
+  } else if (a.phase === "deorbit") {
+    a.pitch = 90;
+    if (Math.abs(wrap(o.pitch - 90)) < 4) thr = a.err === null || a.err < -250 ? 1 : 0.45; // hard, then gently for a precise landing point // gentle, for a precise landing point
+    predict(0.1);
+    if ((a.err !== null && a.err > -2) || o.fuel2 <= 20) a.phase = "reentry";
+  } else {
+    predict(3);
+    // belly into the flow; less angle of attack stretches the glide, more shortens it
+    a.pitch = reentryPitch(o, REENTRY_AOA - (a.err === null ? 0 : lim(a.err * 0.6, -15, 25)));
+  }
+  if (thr === null || thr === 1) a.burn = thr === 1;
+  else if (o.t >= a.tapAt && Math.abs(o.thr - thr) > 0.04) { a.burn = o.thr < thr; a.tapAt = o.t + 0.1; }
+  let off = wrap(a.pitch - o.pitch);
+  if (a.phase === "deorbit" && off < -90) off += 360; // swing round nose up, never through nose down
+  return { burn: a.burn, steer: Math.abs(off) < 0.3 ? 0 : lim(-off / 8, -1, 1) };
 }
 
 // the hand-off to the landing game: start conditions for the descent mission.
@@ -310,6 +340,7 @@ export function handoff(o) {
   return {
     err,
     ok: Math.abs(err) <= o.d.window,
+    tank: shipTank(o),
     start: {
       z,
       y: HANDOFF_ALT * 1000,

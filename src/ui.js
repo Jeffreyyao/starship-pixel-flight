@@ -2,7 +2,7 @@
 // radar with the predicted path, contextual hints and the result card.
 // Plain DOM; main.js calls update() every frame.
 
-import { U, MIN_THR, predict, shipPoints } from "./physics.js";
+import { U, MIN_THR, predict, shipPoints, vehOf } from "./physics.js";
 import { PLANET_R, ATMO, altOf } from "./orbit.js";
 import { TOWER_H, TOWER_HALF, BUILDING, PAD_A, PAD_B, PAD_R, PAD_TOP, LEG_DROP, SHORE_Z, ARM_TOP } from "./model.js";
 
@@ -32,12 +32,11 @@ const CSS = `
 .sg-keys { position: fixed; right: 14px; bottom: calc(var(--foot-h, 0px) + 14px); z-index: 6; padding: 8px 10px; font-size: 11px; color: #8590ab; pointer-events: none; }
 .sg-keys kbd, .sg-menu kbd, .sg-res kbd, .sg-menu .key { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 4px; text-align: center; color: #fff5d6; background: #1d2542; border: 1px solid #56617f; box-shadow: 0 2px 0 #000; font-style: normal; }
 .sg-legend .key { margin-bottom: 3px; }
-/* the guide to the tilt asked of the ship while it is turning there: a dashed line the length of its nose, with a ring where the nose will be */
-.sg-ghost { position: fixed; left: 0; top: 0; z-index: 5; width: 0; height: 0; pointer-events: none; }
-.sg-ghost i { position: absolute; left: -2px; bottom: 0; width: 4px; height: var(--len, 60px); border-radius: 2px;
-  background: repeating-linear-gradient(to top, #fff5d6 0 7px, transparent 7px 14px); }
-.sg-ghost i::after { content: ""; position: absolute; box-sizing: border-box; left: 50%; top: -5px; width: 10px; height: 10px; margin-left: -5px;
-  border: 2px solid #fff5d6; border-radius: 50%; }
+/* the slide stick: a track where the pointer went down, with a knob under it */
+.sg-stick { position: fixed; left: 0; top: 0; z-index: 5; width: 0; height: 0; pointer-events: none; }
+.sg-stick::before { content: "◀"; position: absolute; left: -82px; top: -18px; box-sizing: border-box; width: 164px; height: 36px; padding: 0 8px; font: 14px/32px ui-monospace, Menlo, monospace; color: #fff5d6; background: rgba(14, 20, 40, .55); border: 2px solid #56617f; border-radius: 18px; }
+.sg-stick::after { content: "▶"; position: absolute; left: 60px; top: -16px; font: 14px/32px ui-monospace, Menlo, monospace; color: #fff5d6; }
+.sg-stick i { position: absolute; z-index: 1; left: -15px; top: -15px; width: 30px; height: 30px; border-radius: 50%; background: #ffd674; box-shadow: 2px 2px 0 #000; }
 .sg-overlay { position: fixed; inset: 0; z-index: 7; display: flex; align-items: center; justify-content: center; pointer-events: none; }
 .sg-menu, .sg-res { pointer-events: auto; box-sizing: border-box; width: min(684px, calc(100vw - 32px)); max-height: calc(100dvh - 24px); overflow-y: auto; padding: 18px 20px; }
 .sg-menu h1, .sg-res h1 { margin: 0 0 2px; font-size: 22px; letter-spacing: .18em; color: #fff5d6; text-shadow: 3px 3px 0 #ac361a; }
@@ -84,22 +83,22 @@ const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls)
 
 const TIPS = {
   descent: [
-    "Watch the radar: the dotted line is where you're heading. Drag the nose down (→) to stretch the glide, up (←) to shorten it.",
+    "Watch the radar: the dotted line is where you're heading. Steer nose down (→) to stretch the glide, up (←) to shorten it.",
     "Hold the thrust when the hint flashes. Too early wastes fuel, too late and you can't stop.",
-    "Flipping upright pushes you forward. Drag back a little (←) after the flip to brake.",
+    "Flipping upright pushes you forward. Steer left a little after the flip to brake, then steer right to come back upright.",
     "Come in slowly over the last 50 m. The arms close by themselves once you're in the window below them.",
   ],
   hop: [
     "Hovering takes about 50% thrust: tap the button on and off around half way. Climb above the high bay before you lean towards pad B.",
-    "Drag 10–15° to move, then drag the other way to stop. Small, early corrections beat big late ones.",
+    "Lean 10–15° to move, then lean the other way to stop, then bring it back upright. Small, early corrections beat big late ones.",
     "Watch the wind: it pushes harder the higher you fly.",
     "Kill sideways speed before the last 20 m, then settle straight down onto the pad.",
   ],
   orbit: [
-    "Climb dead straight until you clear the tower, then follow the guide pitch: it bends over with your flight path.",
-    "Hold the thrust until APOAPSIS reaches 85–90 km, let go, coast to the top, then burn level until PERIAPSIS passes 80 km.",
-    "Deorbit about three quarters of the way round: drag the nose to retrograde (+90°), then tap the thrust until LANDING ERROR reads about 0.",
-    "On reentry hold the belly into the airflow (the guide pitch). Nose down a little stretches the glide, nose up shortens it.",
+    "The booster falls tail first. Lean a little towards the tower early, then straighten up to brake.",
+    "Start the booster's landing burn when the hint flashes, and keep it above the arms until you are lined up.",
+    "Losing the booster doesn't end the flight, but catching it earns bonus points.",
+    "Starship arrives over the tower on its belly: burn, flip upright, and come down slowly between the arms.",
   ],
 };
 
@@ -142,10 +141,10 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
   const radar = el("div", "sg sg-panel sg-radar sg-hide", `<small data-k="radarname">SIDE RADAR · dotted: predicted path</small><canvas width="250" height="150"></canvas>`);
   const hint = el("div", "sg sg-panel sg-hint sg-hide");
   const toast = el("div", "sg sg-toast");
-  const ghost = el("div", "sg sg-ghost sg-hide", "<i></i>");
+  const stick = el("div", "sg sg-stick sg-hide", "<i></i>");
   const keys = el("div", "sg sg-panel sg-keys sg-hide", `
     <div><kbd>space</kbd> hold: engines light, throttle up to full · let go: down to off</div>
-    <div><kbd>drag</kbd> the ship ⟷ to tilt it (or <kbd>←</kbd><kbd>→</kbd>) · right-click also burns</div>
+    <div><kbd>←</kbd><kbd>→</kbd> steer (or press and slide the mouse) · let go to hold the tilt · right-click also burns</div>
     <div><kbd>F</kbd> time warp: while gliding, faster in orbit</div>
     <div><kbd>C</kbd> camera · <kbd>-</kbd><kbd>=</kbd> pixels · <kbd>P</kbd> pause</div>
     <div><kbd>T</kbd> day/night · <kbd>R</kbd> restart · <kbd>esc</kbd> menu</div>`);
@@ -160,7 +159,7 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
   const renderMenu = () => {
     menu.innerHTML = `
       <h1>STARSHIP · PIXEL FLIGHT</h1>
-      <div class="sub">${touch ? "Fly it yourself. Drag the ship to tilt it; hold THRUST to burn." : "Fly it yourself. Drag the ship to tilt it; hold space to burn."}</div>
+      <div class="sub">${touch ? "Fly it yourself. Slide to steer; hold THRUST to burn." : "Fly it yourself. Steer with ← →; hold space to burn."}</div>
       <div class="sg-cards">${Object.values(missions).map((m, i) => `
         <button class="sg-card ${m.id === pick ? "on" : ""}" data-m="${m.id}">
           <b><kbd>${i + 1}</kbd>${m.label}</b><p>${m.blurb}</p>
@@ -171,12 +170,12 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
       <div class="sg-diff"><span><kbd>T</kbd>time</span>${[["night", "☾ NIGHT"], ["day", "☀ DAY"]].map(([k, l]) => `<button data-t="${k}" class="${time() === k ? "on" : ""}">${l}</button>`).join("")}</div>
       <button class="sg-go">LAUNCH<span class="sg-go-key">  ⏎</span></button>
       ${touch ? `<div class="sg-legend">
-        <span><i class="key">THRUST</i> left thumb: hold to burn, up to full thrust · let go to stop</span><span><i class="key">⟷</i> right thumb: drag anywhere to tilt the ship</span>
+        <span><i class="key">THRUST</i> left thumb: hold to burn, up to full thrust · let go to stop</span><span><i class="key">⟷</i> right thumb: slide anywhere to steer · let go to hold the tilt</span>
         <span><i class="key">⏩</i> time warp while gliding</span><span><i class="key">II</i> pause · <i class="key">CAM</i> camera · <i class="key">☾</i> day/night</span>
         <span><i class="key">↺</i> restart · <i class="key">☰</i> menu</span>
         <span>Landscape gives the widest view.</span>
       </div>` : `<div class="sg-legend">
-        <span><kbd>space</kbd> hold to burn, up to full thrust · let go: down to off</span><span><kbd>drag</kbd> on the ship, left or right, to tilt it (or <kbd>←</kbd><kbd>→</kbd>)</span>
+        <span><kbd>space</kbd> hold to burn, up to full thrust · let go: down to off</span><span><kbd>←</kbd><kbd>→</kbd> steer (or press and slide the mouse) · let go to hold the tilt</span>
         <span><kbd>F</kbd> time warp while gliding, faster in orbit</span><span><kbd>C</kbd> camera distance</span>
         <span><kbd>P</kbd> pause · <kbd>R</kbd> restart · <kbd>esc</kbd> menu</span><span><kbd>-</kbd><kbd>=</kbd> pixel size · <kbd>T</kbd> day/night</span>
       </div>`}`;
@@ -190,7 +189,7 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
   // ---- result
   const res = el("div", "sg-panel sg-res sg-hide");
   overlay.append(menu, res);
-  document.body.append(ghost, tel, otel, radar, hint, toast, keys, overlay);
+  document.body.append(stick, tel, otel, radar, hint, toast, keys, overlay);
 
   const ctx = radar.querySelector("canvas").getContext("2d");
   let toastTimer = 0, tipIdx = 0;
@@ -211,7 +210,8 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
     },
     showOrbit(o) {
       overlay.classList.add("sg-hide");
-      [otel, radar, keys].forEach((e) => e.classList.remove("sg-hide"));
+      [otel, radar].forEach((e) => e.classList.remove("sg-hide"));
+      [tel, keys].forEach((e) => e.classList.add("sg-hide"));
       tel.classList.add("sg-hide");
       O.title.textContent = `ORBITAL FLIGHT · ${o.diffKey.toUpperCase()}`;
       radar.querySelector("small").textContent = "ORBIT MAP · dotted: predicted path";
@@ -233,14 +233,12 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
       if (text && hint.textContent !== text) hint.textContent = text;
       hint.classList.toggle("urgent", !!urgent);
     },
-    // the guide to the tilt asked of the ship: from a point on screen (CSS px),
-    // swung clockwise from straight up, as far as its nose reaches; null hides it
-    ghost(x, y, deg, len, alpha) {
-      ghost.classList.toggle("sg-hide", x == null);
+    // the slide stick, centred on a point on screen (CSS px) with its knob dx along; null hides it
+    stick(x, y, dx) {
+      stick.classList.toggle("sg-hide", x == null);
       if (x == null) return;
-      ghost.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) rotate(${deg.toFixed(1)}deg)`;
-      ghost.style.setProperty("--len", `${len.toFixed(1)}px`);
-      ghost.style.opacity = alpha.toFixed(2);
+      stick.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+      stick.firstChild.style.transform = `translateX(${dx.toFixed(1)}px)`;
     },
     showResult(g) {
       const ok = g.status === "caught" || g.status === "landed";
@@ -290,9 +288,9 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
       F.thr.textContent = g.lit ? `${Math.round(g.thr * 100)}%` : g.fuel <= 0 ? "NO FUEL" : "OFF";
       F.thrbar.style.width = `${g.lit ? g.thr * 100 : 0}%`;
       const fuel = g.fuel / g.fuel0;
-      F.fuel.textContent = `${Math.round(fuel * 100)}%`;
+      F.fuel.textContent = `${(fuel * 100).toFixed(g.mission.tank ? 1 : 0)}%`;
       F.fuelbar.style.width = `${fuel * 100}%`;
-      F.fuelbox.classList.toggle("low", fuel < 0.2);
+      F.fuelbox.classList.toggle("low", g.fuel < g.fuelStart * 0.2);
       const dz = g.mission.target.z - g.z;
       // screen right is -z
       F.tgt.textContent = `${Math.abs(dz) < 1.5 ? "•" : dz < 0 ? "→" : "←"} ${Math.abs(dz).toFixed(0)} m`;
@@ -309,18 +307,18 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
     O.pe.textContent = km(el.pe);
     O.pe.className = o.inOrbit || el.pe > ATMO ? "ok" : "";
     O.pitch.textContent = `${o.pitch.toFixed(0)}°`;
-    O.guide.textContent = `guide ${Math.round(info.guide)}°`;
+    O.guide.textContent = "auto";
     const off = Math.abs(((o.pitch - info.guide + 540) % 360) - 180);
-    O.pitch.className = o.phase === "pad" ? "" : off < 5 ? "ok" : off < 15 ? "warn" : "bad";
+    O.pitch.className = o.phase !== "ascent" ? "" : off < 5 ? "ok" : off < 15 ? "warn" : "bad";
     O.thr.textContent = o.lit ? `${Math.round(o.thr * 100)}%` : "OFF";
     O.thrbar.style.width = `${o.lit ? o.thr * 100 : 0}%`;
-    O.f1name.textContent = o.stage === 1 ? "BOOSTER" : "BOOSTER (gone)";
+    O.f1name.textContent = `BOOSTER${o.boosterNote || ""}`;
     O.f1.textContent = `${Math.round((o.fuel1 / o.fuel1_0) * 100)}%`;
     O.f1bar.style.width = `${(o.fuel1 / o.fuel1_0) * 100}%`;
     const f2 = o.fuel2 / o.fuel2_0;
     O.f2.textContent = `${Math.round(f2 * 100)}%`;
     O.f2bar.style.width = `${f2 * 100}%`;
-    O.f2box.classList.toggle("low", f2 < 0.15);
+    O.f2box.classList.toggle("low", f2 < 0.12);
     const showHeat = o.deorbited;
     O.heatrow.classList.toggle("sg-hide", !showHeat);
     O.heatbox.classList.toggle("sg-hide", !showHeat);
@@ -334,7 +332,7 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
       O.tgt.textContent = `${Math.max(0, Math.round(o.swept))}° / 360°`;
     }
     O.phase.textContent = { pad: "ON THE PAD", ascent: o.stage === 1 ? "ASCENT · STAGE 1" : "ASCENT · SHIP", orbit: "IN ORBIT", reentry: "REENTRY" }[o.phase] || "";
-    O.warp.textContent = info.warp > 1 ? `WARP ×${info.warp}` : "";
+    O.warp.textContent = info.warp > 1.4 ? `WARP ×${Math.round(info.warp)}` : "";
     drawMap(o, info);
   };
 
@@ -390,14 +388,14 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
     rect((PAD_A - PAD_R) * U, (PAD_A + PAD_R) * U, 2); rect((PAD_B - PAD_R) * U, (PAD_B + PAD_R) * U, 2);
     // target
     ctx.strokeStyle = "#4fd0b0"; ctx.lineWidth = 2;
-    const ty2 = g.mission.id === "descent" ? ARM_TOP * U : 0;
+    const ty2 = g.mission.id === "descent" ? vehOf(g).armTop * U : 0;
     ctx.beginPath(); ctx.moveTo(X(tz) - 7, Y(ty2)); ctx.lineTo(X(tz) + 7, Y(ty2)); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(X(tz), Y(ty2) - 3); ctx.lineTo(X(tz), Y(ty2) - 14); ctx.stroke();
     // predicted path
     ctx.fillStyle = "#ffd674";
     path.forEach((q, i) => { if (i % 2 === 0) ctx.fillRect(Math.round(X(q[0])) - 1, Math.round(Y(q[1] - 21)) - 1, 2, 2); });
     // the ship, drawn along its axis
-    const L = Math.max(7, 50 * sc);
+    const L = Math.max(7, vehOf(g).len * U * sc);
     const bx = X(p.base[0]), by = Y(p.base[1]), nx = bx - p.axis[0] * L, ny = by - p.axis[1] * L;
     ctx.strokeStyle = "#e8ecf3"; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(nx, ny); ctx.stroke();

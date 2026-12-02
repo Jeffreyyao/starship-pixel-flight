@@ -11,11 +11,11 @@
 
 import * as THREE from "three";
 import { SparkRenderer, SplatMesh, dyno } from "@sparkjsdev/spark";
-import { buildShip, buildSite, buildGround, buildBooster, BOOSTER_H, M, MAT_SCALE, COM_Y, ENGINES, CATCH, ARM_Y, TOWER_H, BUILDING, PAD_A, PAD_B, PAD_R, OLM_R, OLM_TOP } from "./model.js";
-import { newOrbitGame, step as orbitStep, altOf, elements, guidePitch, reentryPitch, landingError, predictPath, handoff, attitude, local as orbitLocal, ORBIT_DIFF, ATMO, HANDOFF_ALT, MU } from "./orbit.js";
+import { buildShip, buildSite, buildGround, buildBooster, BOOSTER_H, M, MAT_SCALE, COM_Y, ENGINES, CATCH, ARM_Y, ARM_TOP, TOWER_H, BUILDING, PAD_A, PAD_B, PAD_R, OLM_R, OLM_TOP } from "./model.js";
+import { autopilot, boosterTank, boosterLeft, LIFTOFF_T, newOrbitGame, step as orbitStep, altOf, elements, guidePitch, reentryPitch, landingError, predictPath, handoff, attitude, local as orbitLocal, ORBIT_DIFF, ATMO, HANDOFF_ALT, MU } from "./orbit.js";
 import { buildEarth, EARTH_R, KM } from "./earth.js";
 import { flightState, T_CATCH, T_END, T_IGNITE, smooth, lerp } from "./flight.js";
-import { MISSIONS, DIFFICULTY, newGame, step as physicsStep, shipPoints, stoppingDistance, U } from "./physics.js";
+import { MISSIONS, DIFFICULTY, newGame, step as physicsStep, shipPoints, stoppingDistance, vehOf, hangY, BOOSTER_RETURN, U } from "./physics.js";
 import { newShatter, stepShatter, shatterTransforms } from "./shatter.js";
 import { createUI } from "./ui.js";
 import { createTouchControls, isTouchDevice } from "./touch.js";
@@ -684,7 +684,7 @@ function attractCamera(t, com) {
 }
 
 // The game camera: a steady side view. It looks across the flight plane
-// from +x (turned 20° towards the sea), so dragging the ship, or ← and →,
+// from +x (turned 20° towards the sea), so steering, with the stick or ← →,
 // always turns it the way it looks on screen. It leads the ship along its
 // velocity, leans towards the target, pulls back with speed and pulls in for
 // the landing.
@@ -727,15 +727,15 @@ function gameCamera(g, dt, shipC) {
 
 // ---------------------------------------------------------------- game state
 // Input: one button for the engines (space, the right mouse button or the
-// on-screen THRUST button), a drag on the ship for its tilt (or ← →), and F
+// on-screen THRUST button), a slide stick (or ← →, A D) to steer, and F
 // (or the on-screen ⏩) to speed up time.
-const keys = { burn: false, left: false, right: false, warp: false, drag: null };
+const keys = { burn: false, left: false, right: false, warp: false, steer: 0 };
 // every press of the thrust button burns for at least this long, so a tap
 // quicker than a frame (the fine control, with a single button) still registers
 const BURN_PULSE = 0.06;
 let burnPulse = 0;
 const burnDown = () => { keys.burn = true; burnPulse = BURN_PULSE; };
-const flightInput = () => ({ burn: keys.burn || burnPulse > 0, drag: keys.drag, left: keys.left, right: keys.right });
+const flightInput = () => ({ burn: keys.burn || burnPulse > 0, steer: keys.steer, left: keys.left, right: keys.right });
 let mode = "loading", game = null, attractT = 0, endTimer = 0, paused = false, steam = 0, caughtAt = -1, lastTime = 0;
 let ui = null, flapAnim = 0, touchMode = false, touch = null;
 const DT = 1 / 120;
@@ -747,10 +747,11 @@ let cur = { mission: "descent", diff: "cadet" };
 function setMode(m) { mode = m; document.documentElement.classList.toggle("ss-play", m === "play"); }
 function startGame(missionId, diffId) {
   cur = { mission: missionId, diff: diffId };
-  dragEnd();
+  stickEnd();
   clearTransition();
   resetFacilities();
   attachBooster();
+  boosterRun = null;
   if (view !== "local") setView("local");
   orb = null;
   game = null;
@@ -770,10 +771,13 @@ function startGame(missionId, diffId) {
   cam.snap = true;
   cam.shake = 0;
   groups.root.visible = true;
+  wreck = null;
   groups.legs.visible = missionId === "hop";
   groups.booster.visible = missionId === "orbit";
   beams.descent.visible = missionId === "descent";
   beams.hop.visible = missionId === "hop";
+  boosterScore = null;
+  orbWarp = 1;
   uAux.value.z = -1;
   uEx.value.w = 0;
   if (orb) ui.showOrbit(orb); else ui.showFlight(game);
@@ -781,11 +785,11 @@ function startGame(missionId, diffId) {
   touch?.setPaused(false);
   ui.toast({ descent: "ENTRY INTERFACE", hop: "PAD A · READY", orbit: "STARBASE · GO FOR LAUNCH" }[missionId]);
 }
-function togglePause() { paused = !paused; dragEnd(); touch?.setPaused(paused); }
+function togglePause() { paused = !paused; stickEnd(); touch?.setPaused(paused); }
 function cycleCamera() { cam.zoom = (cam.zoom + 1) % ZOOMS.length; cam.snap = view === "space"; ui.toast(`CAMERA · ${(view === "space" ? SPACE_ZOOM_NAMES : ZOOM_NAMES)[cam.zoom]}`); }
 function toMenu() {
   setMode("menu");
-  dragEnd();
+  stickEnd();
   clearTransition();
   game = null;
   orb = null;
@@ -796,6 +800,7 @@ function toMenu() {
   uEx.value.w = 0;
   attractT = 0;
   groups.root.visible = true;
+  wreck = null;
   groups.legs.visible = false;
   beams.descent.visible = beams.hop.visible = false;
   uAux.value.z = -1;
@@ -816,8 +821,8 @@ window.addEventListener("keydown", (e) => {
   if (k === "t") return toggleTheme();
   if (mode === "menu") return ui.menuKey(k === "enter" ? "Enter" : k);
   if (mode === "play") {
-    if (k === "ArrowLeft") keys.left = true;
-    else if (k === "ArrowRight") keys.right = true;
+    if (k === "ArrowLeft" || k === "a") keys.left = true;
+    else if (k === "ArrowRight" || k === "d") keys.right = true;
     else if (k === " " || k === "ArrowUp") burnDown();
     else if (k === "f") keys.warp = true;
     else if (k === "p") togglePause();
@@ -832,54 +837,57 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("keyup", (e) => {
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  if (k === "ArrowLeft") keys.left = false;
-  if (k === "ArrowRight") keys.right = false;
+  if (k === "ArrowLeft" || k === "a") keys.left = false;
+  if (k === "ArrowRight" || k === "d") keys.right = false;
   if (k === " " || k === "ArrowUp") keys.burn = false;
   if (k === "f") keys.warp = false;
 });
-window.addEventListener("blur", () => { dragEnd(); keys.burn = keys.left = keys.right = keys.warp = false; });
+window.addEventListener("blur", () => { stickEnd(); keys.burn = keys.left = keys.right = keys.warp = false; });
 
-// Dragging the ship: a drag anywhere on the play field (the ship itself is a
-// small, moving target for a thumb) tilts it by how far the pointer has
-// travelled sideways since it went down: to the right is clockwise, the way
-// it looks on screen. Letting go holds the tilt. The ship turns to it at its
-// own rate, so a dashed guide shows where the nose is heading meanwhile.
-const drag = { id: null, x: 0, base: 0, deg: 0 };
+// The slide stick: press anywhere on the play field and a small stick appears
+// there. Slide right and the nose turns right, further for more; let go and it
+// centres. Past full deflection the stick follows the pointer, so sliding back
+// always answers at once.
+const STICK = 64, STICK_DEAD = 5; // px to full deflection, and to the first response
+const stick = { id: null, x: 0, y: 0 };
 let burnPtr = null; // the pointer holding the right mouse button
 const canvas = renderer.domElement;
-function dragStart(e) {
-  if (drag.id !== null || mode !== "play" || paused || !(game || orb)) return;
-  const { w, h } = viewportSize();
-  drag.id = e.pointerId;
-  drag.x = e.clientX;
-  drag.base = (game || orb).cmd;
-  drag.deg = 90 / Math.max(200, Math.min(400, 0.5 * Math.min(w, h))); // half the short side of the window is a quarter turn
+function stickStart(e) {
+  if (stick.id !== null || mode !== "play" || paused || !game) return;
+  stick.id = e.pointerId;
+  stick.x = e.clientX;
+  stick.y = e.clientY;
   try { canvas.setPointerCapture(e.pointerId); } catch {}
-  document.documentElement.classList.add("ss-drag");
-  touch?.setDrag(true);
+  document.documentElement.classList.add("ss-steer");
+  touch?.setSteer(true);
+  ui.stick(stick.x, stick.y, 0);
 }
-function dragMove(e) {
-  if (e.pointerId !== drag.id) return;
-  keys.drag = drag.base - (e.clientX - drag.x) * drag.deg;
+function stickMove(e) {
+  if (e.pointerId !== stick.id) return;
+  stick.x = Math.max(e.clientX - STICK, Math.min(e.clientX + STICK, stick.x));
+  const dx = e.clientX - stick.x, d = Math.max(0, Math.abs(dx) - STICK_DEAD) / (STICK - STICK_DEAD);
+  keys.steer = Math.sign(dx) * d;
+  ui.stick(stick.x, stick.y, dx);
 }
-function dragEnd() {
-  if (drag.id === null) return;
-  drag.id = null;
-  keys.drag = null;
-  document.documentElement.classList.remove("ss-drag");
-  touch?.setDrag(false);
+function stickEnd() {
+  if (stick.id === null) return;
+  stick.id = null;
+  keys.steer = 0;
+  document.documentElement.classList.remove("ss-steer");
+  touch?.setSteer(false);
+  ui.stick(null);
 }
 canvas.addEventListener("pointerdown", (e) => {
   if (mode !== "play") return;
   if (e.button === 2) { burnPtr = e.pointerId; burnDown(); } // the mouse's thrust button
-  else if (e.button === 0) dragStart(e);
+  else if (e.button === 0) stickStart(e);
 });
-canvas.addEventListener("pointermove", dragMove);
+canvas.addEventListener("pointermove", stickMove);
 for (const ev of ["pointerup", "pointercancel"]) canvas.addEventListener(ev, (e) => {
   if (e.pointerId === burnPtr) { burnPtr = null; keys.burn = false; }
-  if (e.pointerId === drag.id) dragEnd();
+  if (e.pointerId === stick.id) stickEnd();
 });
-canvas.addEventListener("lostpointercapture", (e) => { if (e.pointerId === drag.id) dragEnd(); });
+canvas.addEventListener("lostpointercapture", (e) => { if (e.pointerId === stick.id) stickEnd(); });
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
 // what to tell the pilot right now
@@ -887,27 +895,40 @@ function coach(g) {
   if (g.status !== "flying") return [null];
   const p = shipPoints(g), alt = p.base[1], d = g.diff, tilt = Math.abs(g.pitch);
   const burn = touchMode ? "hold THRUST" : "hold space";
+  if (g.booster) {
+    const hang = hangY(g) * U, burnAt = stoppingDistance(g) * 1.2 + 130 + hang, dz = g.mission.target.z - g.z;
+    const way = dz > 0 ? "←" : "→", close = Math.abs(dz) < 12;
+    if (!g.lit) {
+      if (g.fuel <= 0) return ["OUT OF FUEL", true];
+      if (alt < burnAt && g.vy < -20) return [`LANDING BURN · ${burn} NOW`, true];
+      return [`You have the booster · lean ${way} to drift towards the tower · get ready to burn`, false];
+    }
+    if (tilt > 25) return [`Too much lean: steer ${g.pitch > 0 ? "→" : "←"} to straighten up`, true];
+    if (close && alt < hang + 60) return [`Come down slowly between the arms: ≤ ${d.vy} m/s down, ≤ ${d.vh} m/s sideways`, false];
+    if (alt < hang + 60) return [`Stay above the arms · move ${way} over the green beam`, true];
+    return [`Brake with the engines · lean ${way} towards the green beam, then straighten up`, false];
+  }
   if (g.mission.id === "descent") {
     const stop = stoppingDistance(g), burnAt = stop * 1.25 + 160;
     if (!g.lit) {
       if (g.fuel <= 0) return ["OUT OF FUEL", true];
-      if (alt < burnAt) return [`${burn} NOW, then drag ← to flip upright`, true];
+      if (alt < burnAt) return [`${burn} NOW, then steer ← to flip upright`, true];
       if (alt < burnAt + 300) return [`Get ready to burn (${burn})`, false];
-      if (g.t < 9) return [`Belly-flop glide · drag ⟷ to tilt: nose down (→) flies farther, nose up (←) falls shorter${touchMode ? "" : " · F: time warp"}`, false];
+      if (g.t < 9) return [`Belly-flop glide · steer ⟷: nose down (→) flies farther, nose up (←) falls shorter${touchMode ? "" : " · F: time warp"}`, false];
       return ["Line up with the tower (green beam): watch the dotted path on the radar", false];
     }
-    if (g.pitch < -35) return ["DRAG ← TO FLIP UPRIGHT", true];
-    if (alt > 260) return ["Burn hard · drag ← to brake your forward drift", false];
+    if (g.pitch < -35) return ["STEER ← TO FLIP UPRIGHT", true];
+    if (alt > 260) return ["Burn hard · steer ← to brake your forward drift", false];
     const zu = g.z / U;
     if (Math.abs(zu - CATCH[2]) < 0.4 && alt < 110) return [g.arms < 0.5 ? "CHOPSTICKS CLOSING · ease off and come down slowly" : "In the window · come down slowly", false];
     return [`Slide under the arms (beam) · keep it upright · tap the thrust to slow to ≤ ${d.vy} m/s down, ≤ ${d.vh} m/s sideways, ≤ ${d.tilt}° tilt`, false];
   }
   if (!g.airborne) return [`${burn} to lift off · hovering takes about 50%: tap it on and off`, false];
   const zu = g.z / U;
-  if (zu < BUILDING.z + 1.2 && alt < (BUILDING.h + 0.6) * U) return ["Climb above the high bay before you drag ← towards pad B", alt < BUILDING.h * U && zu > BUILDING.z - 1.8];
+  if (zu < BUILDING.z + 1.2 && alt < (BUILDING.h + 0.6) * U) return ["Climb above the high bay before you steer ← towards pad B", alt < BUILDING.h * U && zu > BUILDING.z - 1.8];
   if (Math.abs(zu - PAD_B) < 1.6 && alt < 70) return [`Over pad B · settle straight down: ≤ ${d.vy} m/s, ≤ ${d.vh} m/s sideways, ≤ ${d.tilt}°`, false];
-  if (tilt > 25) return [`Too much lean: drag ${g.pitch > 0 ? "→" : "←"} to level out or you'll lose height`, true];
-  return ["Drag ← to fly to pad B, drag → to slow down · tap the thrust to keep your height", false];
+  if (tilt > 25) return [`Too much lean: steer ${g.pitch > 0 ? "→" : "←"} to level out or you'll lose height`, true];
+  return ["Steer ← to fly to pad B, → to slow down · tap the thrust to keep your height", false];
 }
 
 // ---------------------------------------------------------------- shattering
@@ -968,17 +989,31 @@ function resetFacilities() {
   armFreeze = false;
   for (const sh of Object.values(shatters)) resetShatter(sh);
 }
+// What has just blown up. It is moved out of sight, not hidden: hiding it changes
+// the list of splats, and Spark then holds the last picture until it has sorted
+// them all again, a freeze right as the explosion starts.
+let wreck = null;
+// the debris code runs slowly the first time, so run it once while loading
+function warmUpShatter() {
+  const members = shatters.tower.def.members;
+  const sim = newShatter(members, { p: [0, 1.5, 0.4], v: [0, 0, 0], blast: 1.3, speed: 1, topple: 0.55, axis: [0, 0], hinge: 0.2, dir: -1 });
+  for (let k = 0; k < 150; k++) stepShatter(sim, 1 / 60);
+  shatterTransforms(sim);
+}
 // a crash: fireball at the impact, the ship gone, the facility (if any) breaks
 function crashFx(P, hit, shipZ, shipV = [0, 0, 0]) {
   cam.shake = 0.3;
   uAux.value.z = 0;
   uBoom.value.copy(P);
-  groups.root.visible = false;
+  wreck = game?.booster ? groups.booster : groups.root;
   if (hit) shatterFacility(hit, P, shipZ, shipV);
 }
 
 // ---------------------------------------------------------------- orbital mission
-let orb = null, view = "local", orbWarp = 1, orbPredAt = 0, boosterFree = null;
+// the booster's return: null until staging, "flyback" while it turns round in
+// space, "landing" while the player flies it, "done" after
+let boosterRun = null, boosterScore = null, flybackT = 0;
+let orb = null, view = "local", orbWarp = 1, orbPredAt = 0;
 const orbInfo = { el: null, err: null, path: [], guide: 0, warp: 1 };
 const D2R = Math.PI / 180;
 const SPACE_ZOOMS = [11, 30, 135], SPACE_ZOOM_NAMES = ["FOLLOW", "WIDE", "MAP"];
@@ -1019,7 +1054,7 @@ function applySpace() {
 }
 function setView(v) {
   view = v;
-  spaceLift = orb && orb.stage === 2 ? 0.9 : BOOSTER_H + 1.9;
+  spaceLift = orb && orb.stage === 2 && boosterRun !== "flyback" ? 0.9 : BOOSTER_H + 1.9;
   const space = v === "space";
   siteGroup.visible = !space;
   spaceGroup.visible = space;
@@ -1031,19 +1066,29 @@ function attachBooster() {
   groups.root.add(groups.booster);
   groups.booster.position.set(0, -BOOSTER_H, 0);
   groups.booster.quaternion.identity();
-  boosterFree = null;
 }
-// how fast game time runs: real time near the ground and in burns, faster on the coasts
-function orbitWarp(o) {
+// how fast game time runs: real time near the ground and in burns, faster on the
+// coasts, and slow enough to watch while the heat shield glows
+function orbitWarpWant(o) {
   if (o.status !== "flying") return 1;
-  const alt = altOf(o);
+  const alt = altOf(o), phase = o.auto?.phase;
   if (o.phase === "pad" || alt < 1) return 1;
   if (view === "local") return 2;
-  if (o.lit && o.inOrbit) return 1; // the deorbit burn is delicate: real time
-  if (o.lit) return 4;
-  if (o.deorbited) return alt > 45 ? (keys.warp ? 15 : 5) : 3;
-  if (o.inOrbit) return keys.left || keys.right || drag.id !== null ? 6 : keys.warp ? 120 : 30; // slow down while turning
-  return keys.warp ? 40 : 10;
+  if (phase === "deorbit") return o.lit || Math.abs(o.pitch - 90) < 25 ? 1 : 5; // turning round, then a delicate burn
+  if (o.lit || boosterRun === "flyback") return 4;
+  if (o.deorbited) {
+    const speed = Math.hypot(o.vu, o.vv), fast = keys.warp ? 2.5 : 1;
+    if (Math.abs(o.w) > 4 && alt > ATMO + 12) return 4; // turning the belly forward
+    if (alt > ATMO + 16) return 30 * fast;
+    if (speed > 0.45) return 9 * fast;
+    return alt > 6 ? 12 : 4; // falling through the lower air
+  }
+  return o.inOrbit ? (keys.warp ? 120 : 30) : keys.warp ? 40 : 10;
+}
+// eases between those, so nothing jumps
+function orbitWarp(o, dt) {
+  const want = orbitWarpWant(o);
+  return orbWarp * Math.exp(Math.log(want / orbWarp) * (1 - Math.exp(-dt * (want < orbWarp ? 5 : 2))));
 }
 
 const basis = new THREE.Matrix4(), vNose = new THREE.Vector3(), vBelly = new THREE.Vector3(), vX = new THREE.Vector3(), vP = new THREE.Vector3();
@@ -1104,57 +1149,53 @@ let spaceLift = BOOSTER_H + 1.9;
 function poseOrbitSpace(o, dt, now) {
   const a = attitude(o), alt = altOf(o), speed = Math.hypot(o.vu, o.vv);
   uSpace.value = 0;
-  const liftWant = o.stage === 1 ? BOOSTER_H + 1.9 : 0.9;
+  const liftWant = o.stage === 1 || boosterRun === "flyback" ? BOOSTER_H + 1.9 : 0.9;
   spaceLift += (liftWant - spaceLift) * (1 - Math.exp(-dt * 0.6));
   renderPos(o.u, o.v, vP);
   vP.addScaledVector(rr.copy(vP).normalize(), spaceLift);
   groups.root.position.copy(vP);
   orientSpace(groups.root, a.nu, a.nv, a.bu, a.bv);
-  const reentering = o.deorbited && alt < ATMO + 10;
+  const reentering = o.deorbited && alt < ATMO + 14;
   setFlaps(reentering ? 0.25 : 1.25, reentering ? 0.25 : 1.25, reentering ? 0.2 : 1.1, reentering ? 0.2 : 1.1);
-  groups.booster.visible = o.stage === 1 || !!boosterFree;
+  groups.booster.visible = o.stage === 1 || boosterRun === "flyback";
   // the sun: over Starbase by day, behind the planet at night
   const sun = isDay() ? [0.45, 0.75, -0.48] : [0.45, -0.75, 0.48];
   uEx.value.set(...sun, 0);
   scene.updateMatrixWorld(true);
-  const thr = o.lit ? o.thr : 0, stack = o.stage === 1;
+  const thr = o.lit ? o.thr : 0, stack = o.stage === 1, flyback = boosterRun === "flyback";
   (stack ? groups.booster : groups.ship).localToWorld(tmpV.set(0, -0.3, 0));
-  const plasma = reentering && alt < ATMO ? smooth((speed - 0.7) / 0.9) * smooth((ATMO - alt) / 12) : 0;
+  const plasma = reentering ? smooth((speed - 0.2) / 0.9) * smooth((ATMO + 14 - alt) / 18) : 0;
   const boomAge = uAux.value.z;
   if (boomAge >= 0) { uEng.value.copy(uBoom.value); uFx.value.set(3.4 * Math.exp(-boomAge * 1.2), 0, 0, 0); }
   else {
     uEng.value.copy(tmpV);
     uFx.value.set(thr * 2.2, stack ? 0 : thr, 0, plasma);
-    uEx.value.w = stack ? thr : 0;
+    uEx.value.w = stack ? thr : flyback ? smooth((flybackT - 3) / 0.6) : 0;
   }
-  // the spent booster falls away
-  if (boosterFree) {
-    const gdt = dt * orbWarp;
-    for (let k = 0, n = Math.ceil(gdt / 0.2); k < n; k++) {
-      const h = gdt / n, r = Math.hypot(boosterFree.u, boosterFree.v), g = MU / (r * r * r);
-      boosterFree.vu -= boosterFree.u * g * h; boosterFree.vv -= boosterFree.v * g * h;
-      boosterFree.u += boosterFree.vu * h; boosterFree.v += boosterFree.vv * h;
-    }
-    boosterFree.age += gdt;
-    boosterFree.pitch += 6 * gdt;
-    const ba = attitude(o, boosterFree.u, boosterFree.v, boosterFree.pitch);
-    renderPos(boosterFree.u, boosterFree.v, groups.booster.position);
-    groups.booster.position.addScaledVector(rr.copy(groups.booster.position).normalize(), spaceLift);
+  // the spent booster drops back, swings round and burns for home. (Drawn far
+  // larger than the planet's scale, so its distance from the ship is staged)
+  if (flyback) {
+    const turn = smooth(flybackT / 3), gap = 0.15 + Math.min(1, flybackT / 8) * 0.4 + 0.09 * flybackT * flybackT;
+    const ba = attitude(o, o.u, o.v, o.sep.pitch + (75 - o.sep.pitch) * turn);
+    vNose.set(0, a.nv, -a.nu);
+    // it starts right under the ship, then slides back along the ground track
+    boosterC.copy(vP).addScaledVector(vNose, -(BOOSTER_H - BOOSTER_COM)).addScaledVector(tt.set(0, -o.u, -o.v).normalize(), -gap);
     orientSpace(groups.booster, ba.nu, ba.nv, ba.bu, ba.bv);
-    groups.booster.position.addScaledVector(vNose.set(0, ba.nv, -ba.nu), -BOOSTER_H);
-    if (boosterFree.age > 120 || Math.hypot(boosterFree.u, boosterFree.v) < EARTH_R / KM) groups.booster.visible = false;
+    groups.booster.position.copy(boosterC).addScaledVector(vNose, -BOOSTER_COM);
   }
   // camera: beside the ship with the local horizon level; MAP shows the whole planet
   const fit = portraitFit(camera.aspect), r = Math.hypot(o.u, o.v);
   rr.copy(vP).normalize();
   tt.set(0, -o.u / r, -o.v / r);
-  const map = cam.zoom === 2;
+  const map = cam.zoom === 2 && !flyback;
   // frame the whole stack (and its plume) while the booster is on, the ship after
-  if (map) want.set(0, 0, 0);
+  // both of them as they part, then the booster
+  if (flyback) want.copy(vP).lerp(boosterC, 0.5 + 0.5 * smooth((flybackT - 3) / 3)).addScaledVector(rr, 0.3);
+  else if (map) want.set(0, 0, 0);
   else if (stack) want.copy(vP).addScaledVector(vNose.set(0, a.nv, -a.nu), -1.4).addScaledVector(rr, 0.3);
   // the higher you are, the more the camera looks down to keep the horizon in view
   else want.copy(vP).addScaledVector(rr, 1.0 - Math.min(1.8, alt * KM * 0.4));
-  const dist = SPACE_ZOOMS[cam.zoom] * fit * (stack && !map ? 1.35 : 1);
+  const dist = SPACE_ZOOMS[flyback ? 0 : cam.zoom] * fit * ((stack || flyback) && !map ? 1.35 : 1);
   if (cam.snap) { cam.focus.copy(want); cam.dist = dist; cam.snap = false; }
   cam.focus.lerp(want, 1 - Math.exp(-dt * 6));
   cam.dist += (dist - cam.dist) * (1 - Math.exp(-dt * 2.5));
@@ -1187,10 +1228,11 @@ function startHandoff(o) {
     endTimer = 1.6;
     return;
   }
-  const mission = { ...MISSIONS.descent, label: MISSIONS.orbit.label, start: h.start };
+  const mission = { ...MISSIONS.descent, label: MISSIONS.orbit.label, start: h.start, tank: h.tank };
   game = newGame(mission, DIFFICULTY[cur.diff]);
   game.missionKey = "orbit"; game.diffKey = cur.diff;
   game.orbit = { err: h.err, t: o.t };
+  resetFacilities(); // the tower is rebuilt if the booster brought it down
   attachBooster();
   groups.booster.visible = false;
   setView("local");
@@ -1201,33 +1243,90 @@ function startHandoff(o) {
   ui.toast(`STARBASE · ${Math.abs(h.err).toFixed(0)} KM ${h.err > 0 ? "SHORT" : "LONG"}`);
 }
 
+// the booster's own flight: placed from its centre of mass, as poseShip does
+const BOOSTER_COM = BOOSTER_RETURN.veh.com, boosterC = new THREE.Vector3();
+function poseBooster(g, bounce) {
+  const b = groups.booster;
+  b.quaternion.setFromAxisAngle(X, g.pitch * D2R);
+  b.position.set(0, g.y / U + bounce, g.z / U).sub(offs.set(0, BOOSTER_COM, 0).applyQuaternion(b.quaternion));
+}
+function flyShip(dt) {
+  const o = orb;
+  for (let left = dt; left > 1e-9 && o.status === "flying"; left -= 0.03) orbitStep(o, autopilot(o), Math.min(0.03, left), 1);
+  o.events.length = 0;
+}
+// the booster is back over Starbase: the player lands it
+function startBoosterLanding() {
+  boosterRun = "landing";
+  game = newGame({ ...BOOSTER_RETURN, tank: boosterTank(orb) }, DIFFICULTY[cur.diff]);
+  game.missionKey = "orbit"; game.diffKey = cur.diff; game.booster = true;
+  setView("local");
+  groups.root.visible = false;
+  groups.booster.visible = true;
+  trans = { t: 0, phase: "in" };
+  beams.descent.visible = true;
+  steam = 0; acc = 0; caughtAt = -1; endTimer = 0;
+  ui.showFlight(game);
+  ui.toast("LAND THE BOOSTER");
+}
+// landed or lost: back to Starship, still flying itself
+function returnToShip(g) {
+  boosterRun = "done";
+  boosterScore = g.status === "caught" ? g.result.score : null;
+  orb.fuel1 = boosterScore === null ? 0 : boosterLeft(g);
+  orb.boosterNote = boosterScore === null ? " (lost)" : " (home)";
+  game = null;
+  resetFacilities();
+  attachBooster();
+  groups.booster.visible = false;
+  groups.root.visible = true;
+  wreck = null;
+  beams.descent.visible = false;
+  uAux.value.z = -1;
+  uEx.value.w = 0;
+  steam = 0; acc = 0; caughtAt = -1; endTimer = 0;
+  cam.shake = 0;
+  orbPredAt = 0;
+  stickEnd();
+  setView("space");
+  trans = { t: 0, phase: "in" };
+  ui.showOrbit(orb);
+  ui.toast("BACK TO STARSHIP");
+}
+
 function frameOrbit(dt, now, draw = true) {
   const o = orb;
   if (!paused && o.status === "flying") {
-    orbWarp = orbitWarp(o);
+    orbWarp = orbitWarp(o, dt);
     let left = dt * orbWarp;
-    const input = flightInput();
-    if (burnPulse > 0) burnPulse -= dt;
     while (left > 1e-9 && o.status === "flying") {
       const h = Math.min(left, o.lit || altOf(o) < ATMO ? 0.03 : 0.25);
-      orbitStep(o, input, h, orbWarp);
+      orbitStep(o, autopilot(o), h, orbWarp);
       left -= h;
       if (o.deorbited && altOf(o) < HANDOFF_ALT) break;
     }
     for (const ev of o.events.splice(0)) ui.toast(ORB_EVENTS[ev] || ev);
-    if (o.sep && !boosterFree && view === "space") {
+    if (o.sep && !boosterRun && view === "space") {
       scene.attach(groups.booster);
-      boosterFree = { u: o.sep.u, v: o.sep.v, vu: o.sep.vu * 0.985, vv: o.sep.vv * 0.985, pitch: o.sep.pitch, age: 0 };
+      boosterRun = "flyback";
+      flybackT = 0;
     }
   }
-  touch?.setWarp(o.status === "flying" && !o.lit && altOf(o) > 10);
+  touch?.setAuto(true);
+  touch?.setWarp(o.status === "flying" && !o.lit && altOf(o) > 10 && boosterRun !== "flyback");
+  if (boosterRun === "flyback" && !paused) {
+    flybackT += dt;
+    if (flybackT > 3) o.fuel1 = Math.max(0, o.fuel1 - dt); // the burn for home: about six seconds of it
+    if (flybackT > 8.5) beginTransition(null);
+    if (flybackT > 9) { startBoosterLanding(); return frameGame(0, now, draw); }
+  }
   if (o.status === "flying" && o.deorbited && altOf(o) < HANDOFF_ALT) {
     startHandoff(o);
     if (game) return frameGame(dt, now, draw);
   }
   if (view === "local" && altOf(o) > 5.6 && o.status === "flying") beginTransition("space");
   // coming home: dissolve out just above the hand-off to Starbase
-  if (view === "space" && o.deorbited && altOf(o) < 3.0 && o.status === "flying") beginTransition(null);
+  if (view === "space" && o.deorbited && altOf(o) < HANDOFF_ALT + Math.hypot(o.vu, o.vv) * orbWarp * 0.4 && o.status === "flying") beginTransition(null);
   // a failed ascent falling back: back to the launch view before it hits the ground
   if (view === "space" && !o.inOrbit && altOf(o) < 4.5 && o.status === "flying") beginTransition("local");
   // predictions for the HUD and the map, a few times a second
@@ -1248,7 +1347,6 @@ function frameOrbit(dt, now, draw = true) {
     else crashFx(groups.root.position.clone(), null, 0);
   }
   if (view === "local") poseOrbitLocal(o, dt, now); else poseOrbitSpace(o, dt, now);
-  askGhost(o.cmd);
   touch?.setThr(o.lit ? o.thr : 0);
   if (!paused) { if (uAux.value.z >= 0) uAux.value.z += dt; updateShatter(dt); updateTransition(dt); }
   ui.updateOrbit(o, orbInfo);
@@ -1261,48 +1359,22 @@ function frameOrbit(dt, now, draw = true) {
   if (draw) render(now);
 }
 
-// what to tell the pilot during the orbital flight
+// what the computer is doing during the orbital flight
 function coachOrbit(o, info) {
   if (o.status !== "flying") return [null];
-  const alt = altOf(o), el = info.el, gp = Math.round(info.guide);
-  const diff = ((info.guide - o.pitch + 540) % 360) - 180, off = Math.abs(diff), turn = off < 4 ? "✓" : diff > 0 ? "drag ←" : "drag →";
-  const f = attitude(o).f, vr = o.vu * f.ru + o.vv * f.rv;
-  const burn = touchMode ? "hold THRUST" : "hold space", tap = touchMode ? "tap THRUST" : "tap space";
-  if (o.phase === "pad") return [`${burn} to lift off · climb straight up: the tower is right beside you`, false];
-  if (alt < 0.4) return ["Straight up until you clear the tower · don't tilt yet", Math.abs(o.pitch) > 2];
-  if (!o.inOrbit) {
-    if (o.lit && el.ap < 85) return [`Gravity turn: follow the guide (${gp}°) ${turn} · keep the thrust on${o.stage === 1 ? " · the booster drops off when it runs dry" : ""}`, off > 15];
-    if (vr > 0.015) return [o.lit ? "Apoapsis 85 km+: let go to cut the engines and coast to the top" : "Coasting up to apoapsis · at the top, drag the nose level and burn until PERIAPSIS > 80 km", o.lit && el.ap > 110];
-    return [`At the top: nose level (−90°) ${off > 4 ? turn : "✓"} and ${burn} until PERIAPSIS > 80 km`, !o.lit];
-  }
-  if (!o.deorbited) {
-    const sw = o.swept;
-    if (sw < 200) return [`In orbit! ${Math.round(sw)}° of 360° round · deorbit after about 220°: drag the nose to retrograde (+90°)`, false];
-    const e = info.err;
-    const now = e == null ? "still in orbit" : Math.abs(e) < 3 ? "on target ✓ · let go" : e > 0 ? `${e.toFixed(0)} km short` : `${(-e).toFixed(0)} km long`;
-    return [`DEORBIT: nose retrograde (+90°) ${off > 4 ? turn : "✓"} · ${tap} until LANDING ≈ 0 km · now ${now}`, sw > 300];
-  }
-  if (o.heat > 0.3) return ["HEAT SHIELD! Turn the belly into the flow", true];
-  if (alt > ATMO) return [`Heading home · turn the belly into the flow: pitch ${gp}° ${turn}`, off > 30 && alt < ATMO + 12];
-  const e = info.err;
-  return [`Reentry · belly into the flow (${gp}°) ${turn} · ${e == null ? "" : Math.abs(e) < 3 ? "on target ✓" : e > 0 ? `${e.toFixed(0)} km short: drag → nose down to stretch` : `${(-e).toFixed(0)} km long: drag ← nose up to shorten`}`, off > 35];
+  if (boosterRun === "flyback") return ["BOOSTER RETURN · turning round and burning for the launch site · you land it next", false];
+  if (o.phase === "pad") return [`Liftoff in ${Math.max(1, Math.ceil(LIFTOFF_T - o.t))}`, false];
+  const faster = touchMode ? "" : " · hold F to speed up";
+  if (!o.inOrbit || o.auto?.phase === "ascent") return ["AUTOPILOT · full throttle to orbit", false];
+  if (!o.deorbited) return [`AUTOPILOT · in orbit, ${Math.round(o.swept)}° of 360° round${o.lit ? " · braking to come home" : faster}`, false];
+  return [`AUTOPILOT · coming home · you land Starship next${faster}`, false];
 }
 
 // ---------------------------------------------------------------- frame
 const comV = new THREE.Vector3();
-// the dashed guide to the tilt asked of the ship: from its centre of mass
-// along where the nose will point once it has turned there
-const ghostCom = new THREE.Vector3(), ghostNose = new THREE.Vector3(), gA = new THREE.Vector3(), gB = new THREE.Vector3();
-let ghostErr = 0; // degrees the ship still has to turn
-function askGhost(cmd) {
-  const o = orb && !game ? orb : null, flying = (o || game).status === "flying";
-  ghostErr = flying ? (o ? ((cmd - o.pitch + 540) % 360) - 180 : cmd - game.pitch) : 0;
-  const q = groups.root.quaternion;
-  ghostCom.set(0, COM_Y, 0).applyQuaternion(q).add(groups.root.position);
-  ghostNose.set(0, 1, 0).applyQuaternion(q).applyAxisAngle(X, THREE.MathUtils.degToRad(ghostErr));
-}
 function render(t) {
   uTime.value = t;
+  if (wreck) wreck.position.y = -500; // its pose is set afresh every frame
   scene.updateMatrixWorld(true);
   uCam.value.copy(camera.position);
   skyGroup.position.copy(camera.position);
@@ -1315,20 +1387,11 @@ function render(t) {
   camera.updateMatrixWorld();
   post.setCamera(camera);
   post.render(renderer, rt.texture, state.quant, state.dither);
-  // the guide only while steering, or after a big swing the ship is still making
-  if (Math.abs(ghostErr) > (drag.id !== null ? 0.5 : 6)) {
-    const { w, h } = viewportSize();
-    gA.copy(ghostCom).project(camera);
-    gB.copy(ghostCom).addScaledVector(ghostNose, 1.15).project(camera);
-    const x0 = ((gA.x + 1) * w) / 2, y0 = ((1 - gA.y) * h) / 2, x1 = ((gB.x + 1) * w) / 2, y1 = ((1 - gB.y) * h) / 2;
-    ui.ghost(x0, y0, (Math.atan2(x1 - x0, y0 - y1) * 180) / Math.PI, Math.hypot(x1 - x0, y1 - y0), 0.35 + 0.55 * Math.min(1, Math.abs(ghostErr) / 20));
-  } else ui.ghost(null);
 }
 
 function frameAttract(dt) {
   attractT += dt;
   if (attractT > T_END) attractT = 0;
-  ghostErr = 0;
   const t = attractT, f = flightState(t);
   comV.fromArray(f.com);
   poseShip(comV.y, comV.z, f.pitch, f.roll);
@@ -1356,6 +1419,7 @@ function frameGame(dt, now, draw = true) {
     const warp = keys.warp && canWarp ? 3 : 1;
     const input = flightInput();
     if (burnPulse > 0) burnPulse -= dt;
+    if (g.booster) flyShip(dt * warp); // Starship keeps climbing meanwhile
     acc += dt * warp;
     while (acc >= DT) {
       const was = g.status;
@@ -1365,11 +1429,11 @@ function frameGame(dt, now, draw = true) {
         endTimer = g.status === "crashed" ? 2.2 : 1.8;
         if (g.status === "crashed") crashFx(new THREE.Vector3(0, Math.max(0.05, g.boomAt[1] / U), g.boomAt[0] / U), g.hit, g.z / U, [0, g.vy / U, g.vz / U]);
         if (g.status === "caught") { caughtAt = now; ui.toast("CAUGHT!"); }
-        if (g.status === "caught" && g.missionKey === "orbit") {
+        if (g.status === "caught" && g.missionKey === "orbit" && !g.booster) {
           // around the world and back into the arms
           const bonus = Math.round(1500 + 600 * (1 - Math.min(1, Math.abs(g.orbit.err) / ORBIT_DIFF[g.diffKey].window)));
-          g.result.score += bonus;
-          g.reason = `Once around the planet and caught · orbit bonus +${bonus}`;
+          g.result.score += bonus + (boosterScore || 0);
+          g.reason = `Once around the planet and caught · orbit bonus +${bonus}${boosterScore ? ` · booster caught +${boosterScore}` : " · booster lost"}`;
         }
         if (g.status === "landed") ui.toast("TOUCHDOWN");
         break;
@@ -1381,19 +1445,20 @@ function frameGame(dt, now, draw = true) {
   // pose
   let bounce = 0, roll = 0;
   if (caughtAt >= 0) { const k = now - caughtAt; bounce = -0.018 * Math.exp(-2.6 * k) * Math.sin(k * 9); roll = 1.2 * Math.exp(-0.7 * k) * Math.sin(k * 2.3); }
-  poseShip(g.y / U + bounce, g.z / U, g.pitch, roll);
+  if (g.booster) poseBooster(g, bounce);
+  else poseShip(g.y / U + bounce, g.z / U, g.pitch, roll);
   // flaps: steering on the glide, folded for the burn
   flapAnim += ((g.lit || g.grounded ? 1 : 0) - flapAnim) * Math.min(1, dt * 1.5);
   const steer = g.w / 30;
   const fwd = lerp(0.22 + 0.3 * steer, 1.25, flapAnim), aft = lerp(0.2 - 0.3 * steer, 1.1, flapAnim);
   setFlaps(fwd, fwd, aft, aft);
   // once the chopsticks have broken, they stay where they broke
-  if (!armFreeze) setArms(g.mission.id === "descent" ? g.arms : 0.85, bounce);
-  askGhost(g.cmd);
+  if (!armFreeze) setArms(g.mission.id === "descent" ? g.arms : 0.85, bounce + vehOf(g).armTop - ARM_TOP);
+  touch?.setAuto(false);
   touch?.setThr(g.lit ? g.thr : 0);
 
   scene.updateMatrixWorld(true);
-  groups.ship.localToWorld(tmpV.copy(engLocal));
+  (g.booster ? groups.booster : groups.ship).localToWorld(tmpV.copy(engLocal));
   const thr = g.lit ? g.thr : 0;
   const speed = Math.hypot(g.vz, g.vy);
   const p = shipPoints(g);
@@ -1408,9 +1473,11 @@ function frameGame(dt, now, draw = true) {
     if (!paused) uAux.value.z += dt;
     uEng.value.copy(uBoom.value);
     uFx.value.set(3.2 * Math.exp(-boomAge * 1.3), 0, steam, 0);
+    uEx.value.w = 0;
   } else {
     uEng.value.copy(tmpV);
-    uFx.value.set(thr * 2.2 * (0.9 + 0.1 * Math.sin(now * 41) * Math.sin(now * 17)), thr, steam, smooth((speed - 105) / 50));
+    uFx.value.set(thr * (g.booster ? 3 : 2.2) * (0.9 + 0.1 * Math.sin(now * 41) * Math.sin(now * 17)), g.booster ? 0 : thr, steam, g.booster ? 0 : smooth((speed - 105) / 50));
+    uEx.value.w = g.booster ? thr : 0;
   }
   uAux.value.x = 0; uAux.value.y = p.base[0] / U;
 
@@ -1425,8 +1492,12 @@ function frameGame(dt, now, draw = true) {
 
   if (g.status !== "flying" && endTimer > 0 && !paused) {
     endTimer -= dt;
-    if (endTimer <= 0) { setMode("result"); ui.showResult(g); touch?.show(false); }
+    if (endTimer <= 0) {
+      if (g.booster) beginTransition(null);
+      else { setMode("result"); ui.showResult(g); touch?.show(false); }
+    }
   }
+  if (g.booster && g.status !== "flying" && endTimer <= 0 && trans?.phase === "hold") { returnToShip(g); return frameOrbit(0, now, draw); }
   if (draw) render(now);
 }
 
@@ -1444,6 +1515,7 @@ resize();
 const loaded = showLoading("assembling Starship, the tower and the pads…");
 await new Promise((r) => setTimeout(r, 30));
 build();
+warmUpShatter();
 loaded();
 
 // day or night: shaders, palette, sky and sun/moon all follow one switch
@@ -1502,7 +1574,7 @@ if (auto && MISSIONS[auto]) startGame(auto, params.get("diff") === "pilot" ? "pi
 // animation frames (which stop when the tab is hidden)
 let vnow = 0;
 const tick = async (seconds, held = {}) => {
-  Object.assign(keys, { burn: false, left: false, right: false, warp: false, drag: null }, held);
+  Object.assign(keys, { burn: false, left: false, right: false, warp: false, steer: 0 }, held);
   const n = Math.max(1, Math.round(seconds * 60));
   const run = (d, draw) => (mode === "menu" ? frameAttract(d) : (orb && !game ? frameOrbit : frameGame)(d, vnow, draw));
   for (let i = 0; i < n; i++) { vnow += 1 / 60; run(1 / 60, i >= n - 1); }

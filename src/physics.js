@@ -2,7 +2,7 @@
 // difficulty can be tuned headlessly (tools/starship-tune.mjs).
 //
 // The flight is planar: the ship moves in the y–z plane (x = 0) and pitches
-// about x, so tilting it (a drag on the ship, or ← →) maps one-to-one onto
+// about x, so steering it (the slide stick, or ← →) maps one-to-one onto
 // what the side camera shows.
 // Units here are metres and seconds; the renderer divides by U.
 //
@@ -11,7 +11,7 @@
 
 import {
   COM_Y, R, PIN_Y, ARM_TOP, CATCH, FINAL_BASE_Y, TOWER_H, TOWER_HALF, OLM_TOP, OLM_R, SHORE_Z,
-  PAD_A, PAD_B, PAD_R, PAD_TOP, LEG_DROP, BUILDING,
+  PAD_A, PAD_B, PAD_R, PAD_TOP, LEG_DROP, BUILDING, BOOSTER_H,
 } from "./model.js";
 
 export const U = 25; // metres per scene unit
@@ -24,7 +24,13 @@ export const TURN_ACC = 240; // deg/s²: how quickly the ship spins up to, and s
 const PITCH_MIN = -130, PITCH_MAX = 60;
 const CN = 0.00136; // drag across the hull (belly-flop terminal ≈ 85 m/s)
 const CA = 0.0005; // drag along the hull
-const SHIP_LEN = 2.0 * U;
+
+// what is being flown (scene units): centre of mass, length, the pins it hangs
+// from and how high the chopsticks are set to take it
+const SHIP = { name: "Ship", com: COM_Y, len: 2.0, pin: PIN_Y, armTop: ARM_TOP, taper: true };
+const BOOSTER = { name: "Booster", booster: true, com: 0.95, len: BOOSTER_H, pin: BOOSTER_H - 0.235, armTop: ARM_TOP + 0.85, taper: false };
+export const vehOf = (g) => g.mission.veh || SHIP;
+export const hangY = (g) => vehOf(g).armTop - (vehOf(g).pin - 0.015); // base height once it rests on the arms
 
 export const DIFFICULTY = {
   cadet: { label: "CADET", fuel: 1.6, wind: 0.35, vy: 5, vh: 3, tilt: 12, offset: 6 },
@@ -48,19 +54,28 @@ export const MISSIONS = {
   },
 };
 
+// Super Heavy coming home during the orbital mission: tail first, to the tower
+export const BOOSTER_RETURN = {
+  id: "descent", label: "BOOSTER RETURN", veh: BOOSTER,
+  fuel: 36, wind: 0.6, legs: false,
+  target: { z: CATCH[2] * U, y: (BOOSTER.armTop - BOOSTER.pin + 0.015 + BOOSTER.com) * U },
+  start: { z: 480, y: 2300, vz: -18, vy: -140, pitch: 0 }, // from the sea side: the tower stands on the other
+};
+
 // the orbital mission's own flight lives in orbit.js; it ends in a "descent"
 // game for the catch. Listed here so the menu shows it with the others.
 MISSIONS.orbit = {
   id: "orbit", label: "ORBITAL FLIGHT", short: "orbit",
-  blurb: "Launch the full stack, stage, reach orbit, go once around the planet, reenter belly-first and get caught by the tower.",
+  blurb: "The computer flies to orbit and back. You land the booster at the launch site, then bring Starship home to the tower.",
 };
 
 export function newGame(mission, diff) {
-  const s = mission.start, fuel = mission.fuel * diff.fuel;
+  // a tank: what is left of the fuel it flew with; otherwise it starts full
+  const s = mission.start, fuel = mission.tank ? mission.tank.left : mission.fuel * diff.fuel;
   return {
     mission, diff, t: 0,
-    z: s.z, y: s.y, vz: s.vz, vy: s.vy, pitch: s.pitch, w: 0, cmd: s.pitch,
-    thr: 0, lit: false, offT: Infinity, fuel, fuel0: fuel, // offT: seconds since the engines last ran, so the first light is always news
+    z: s.z, y: s.y, vz: s.vz, vy: s.vy, pitch: s.pitch, w: 0,
+    thr: 0, lit: false, offT: Infinity, fuel, fuelStart: fuel, fuel0: mission.tank ? mission.tank.full : fuel, // offT: seconds since the engines last ran, so the first light is always news
     grounded: !!s.grounded, airborne: !s.grounded, maxAlt: 0,
     arms: 0.85, pinPrev: Infinity,
     status: "flying", reason: "", result: null, boomAt: null, events: [],
@@ -82,8 +97,8 @@ function accel(z, y, vz, vy, pitch, thrust, wind) {
 
 export const shipPoints = (g) => {
   const [az, ay] = axisOf(g.pitch);
-  const base = [g.z - az * COM_Y * U, g.y - ay * COM_Y * U];
-  return { base, nose: [base[0] + az * SHIP_LEN, base[1] + ay * SHIP_LEN], axis: [az, ay] };
+  const { com, len } = vehOf(g), base = [g.z - az * com * U, g.y - ay * com * U];
+  return { base, nose: [base[0] + az * len * U, base[1] + ay * len * U], axis: [az, ay] };
 };
 
 // ground height under z (metres), and what is there
@@ -113,7 +128,7 @@ function finish(g, status, reason, offsetM) {
   g.lit = false;
   g.thr = 0;
   const d = g.diff, vy = Math.abs(g.vy), vh = Math.abs(g.vz), tilt = Math.abs(g.pitch);
-  let score = 1000 + (g.fuel / g.fuel0) * 600 - vy * 70 - vh * 70 - tilt * 12 - offsetM * 20;
+  let score = 1000 + (g.fuel / g.fuelStart) * 600 - vy * 70 - vh * 70 - tilt * 12 - offsetM * 20;
   if (g.diff === DIFFICULTY.pilot) score *= 1.5;
   score = Math.max(100, Math.round(score));
   const precise = vy < d.vy * 0.5 && vh < d.vh * 0.5 && offsetM < d.offset && tilt < d.tilt * 0.5;
@@ -121,10 +136,15 @@ function finish(g, status, reason, offsetM) {
   g.vy = g.vz = g.w = 0;
 }
 
-// one fixed step. input: { burn, drag, left, right }
+// how far the player is steering: -1 left .. 1 right (nose clockwise)
+export const steerOf = (input) => Math.max(-1, Math.min(1, (input.steer || 0) + (input.right ? 1 : 0) - (input.left ? 1 : 0)));
+// spin the ship (s.w, deg/s) up or down to a turning rate
+export function spinTo(s, rate, dt) { s.w += Math.max(-TURN_ACC * dt, Math.min(TURN_ACC * dt, rate - s.w)); }
+
+// one fixed step. input: { burn, steer, left, right }
 //   burn   the thrust button is held
-//   drag   the tilt asked for by a drag on the ship (degrees), or null
-//   left, right   walk the tilt at the ship's full turning rate
+//   steer  -1 (full left) .. 1 (full right), from the slide stick
+//   left, right   the same at full deflection, from the keyboard
 export function step(g, input, dt) {
   if (g.status !== "flying") {
     // caught: the arms finish closing; nothing else moves
@@ -150,27 +170,20 @@ export function step(g, input, dt) {
   }
   const thrust = g.lit ? g.thr * MAX_ACC : 0;
 
-  // ---- attitude: the ship turns towards the tilt asked of it and holds it
-  //      there. A drag sets it outright; ← → walk it at the ship's full rate.
+  // ---- attitude. Steering turns the ship; letting go stops the turn and the
+  //      ship holds its tilt. Nothing levels it but the player.
   //      Gimballed engines turn the ship faster than the flaps alone.
   const maxRate = g.lit ? 50 : 30;
-  if (g.grounded) { g.cmd = g.pitch; g.w = 0; } // nothing is asked of it on the ground
+  if (g.grounded) g.w = 0; // it can't turn on the ground
   else {
-    if (input.drag != null) g.cmd = Math.max(PITCH_MIN, Math.min(PITCH_MAX, input.drag));
-    if (input.left) g.cmd = Math.min(PITCH_MAX, g.cmd + maxRate * dt);
-    if (input.right) g.cmd = Math.max(PITCH_MIN, g.cmd - maxRate * dt);
-    const err = g.cmd - g.pitch;
-    if (Math.abs(err) < 0.1) g.w = 0;
-    else {
-      // eases in and out of the turn, so it never overshoots the tilt asked for
-      const want = Math.sign(err) * Math.min(maxRate, Math.sqrt(2 * TURN_ACC * Math.abs(err)));
-      g.w += Math.max(-TURN_ACC * dt, Math.min(TURN_ACC * dt, want - g.w));
-      g.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, g.pitch + g.w * dt));
-    }
+    spinTo(g, -steerOf(input) * maxRate, dt);
+    const p = g.pitch + g.w * dt;
+    g.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, p));
+    if (p !== g.pitch) g.w = 0;
   }
 
   // ---- forces
-  const alt = shipPoints(g).base[1];
+  const veh = vehOf(g), alt = shipPoints(g).base[1];
   const wind = g.grounded ? 0 : windAt(g, g.t) * Math.min(1, alt / 30);
   let [ax, ay] = accel(g.z, g.y, g.vz, g.vy, g.pitch, thrust, wind);
   if (g.grounded) {
@@ -186,7 +199,7 @@ export function step(g, input, dt) {
   // ---- structures: sample points along the hull
   for (let k = 0; k <= 16; k++) {
     const u = k / 16, z = p.base[0] + (p.nose[0] - p.base[0]) * u, y = p.base[1] + (p.nose[1] - p.base[1]) * u;
-    const r = R * (u < 0.64 ? 1 : Math.max(0.15, (1 - u) / 0.36)) * 0.95; // the nose tapers
+    const r = R * (u < 0.64 || !veh.taper ? 1 : Math.max(0.15, (1 - u) / 0.36)) * 0.95; // the nose tapers
     if (Math.abs(z) < (TOWER_HALF + r) * U && y < (TOWER_H + 0.45) * U) return crash(g, "Hit the tower", [z, y], "tower");
     if (Math.abs(z - BUILDING.z * U) < (BUILDING.hz + r) * U && y < BUILDING.h * U) return crash(g, "Hit the high bay", [z, y], "bay");
   }
@@ -195,17 +208,17 @@ export function step(g, input, dt) {
   //      below them, and take it when the pins come down onto them
   if (g.mission.id === "descent") {
     const zu = g.z / U, baseU = p.base[1] / U;
-    const inWindow = Math.abs(zu - CATCH[2]) < 0.4 && Math.abs(g.pitch) < 15 && baseU > FINAL_BASE_Y - 0.1 && baseU < FINAL_BASE_Y + 1.8;
+    const inWindow = Math.abs(zu - CATCH[2]) < 0.4 && Math.abs(g.pitch) < 15 && baseU > hangY(g) - 0.1 && baseU < hangY(g) + 1.8;
     const want = inWindow ? 0 : 0.85;
     g.arms += Math.sign(want - g.arms) * Math.min(Math.abs(want - g.arms), dt * 0.85);
-    const pin = p.base[1] + p.axis[1] * (PIN_Y - 0.015) * U, top = ARM_TOP * U;
+    const pin = p.base[1] + p.axis[1] * (veh.pin - 0.015) * U, top = veh.armTop * U;
     if (g.pinPrev >= top && pin < top && g.arms < 0.25 && zu > 0.44 && zu < 1.0) {
       const vy = -g.vy, vh = Math.abs(g.vz), tilt = Math.abs(g.pitch);
       if (vy > d.vy) return crash(g, `Hit the chopsticks too hard (${vy.toFixed(1)} m/s down)`, [g.z, pin], "arms");
       if (vh > d.vh) return crash(g, `Sliding sideways onto the arms (${vh.toFixed(1)} m/s)`, [g.z, pin], "arms");
       if (tilt > d.tilt) return crash(g, `Too much tilt for the catch (${tilt.toFixed(1)}°)`, [g.z, pin], "arms");
       g.y += top - pin; // settle the pins on the arms
-      return finish(g, "caught", "Ship caught by the chopsticks", Math.abs(g.z - CATCH[2] * U));
+      return finish(g, "caught", `${veh.name} caught by the chopsticks`, Math.abs(g.z - CATCH[2] * U));
     }
     g.pinPrev = pin;
   }
@@ -218,7 +231,7 @@ export function step(g, input, dt) {
     if (pt === p.nose || !g.mission.legs) {
       if (what === "ocean") return crash(g, "Splashdown in the Gulf", pt);
       if (what === "mount") return crash(g, "Dropped onto the launch mount", pt, "mount");
-      return crash(g, g.mission.legs ? "Tipped over" : "No landing legs: Starship has to be caught", pt);
+      return crash(g, g.mission.legs ? "Tipped over" : `No landing legs: the ${veh.name.toLowerCase()} has to be caught`, pt);
     }
     // legs on the ground
     if (!g.airborne) { g.y += gy - (pt[1] - foot); g.vy = Math.max(0, g.vy); g.grounded = true; continue; }
@@ -247,7 +260,7 @@ export function predict(g, seconds = 10, n = 40) {
     const [ax, ay] = accel(z, y, vz, vy, g.pitch, thrust, 0);
     vz += ax * dt; vy += ay * dt; z += vz * dt; y += vy * dt;
     if (i % 4 === 3) out.push([z, y]);
-    if (y - COM_Y * U < 0) break;
+    if (y - vehOf(g).com * U < 0) break;
   }
   return out;
 }

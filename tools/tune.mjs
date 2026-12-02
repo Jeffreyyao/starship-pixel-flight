@@ -1,23 +1,29 @@
 // Headless check of the Starship game's difficulty: flies both missions with a
-// simple autopilot that has only what a player has, a drag that sets the ship's
-// tilt and the one thrust button, and reports whether it makes it, with how
+// simple autopilot that has only what a player has, a stick that steers
+// and the one thrust button, and reports whether it makes it, with how
 // much fuel and margin.
 //   node tools/tune.mjs [--handoff] [--log [descent|hop] [cadet|pilot]]
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MISSIONS, DIFFICULTY, newGame, step, shipPoints, stoppingDistance, predict, U, G, MAX_ACC } from "../src/physics.js";
+import { MISSIONS, DIFFICULTY, newGame, step, BOOSTER_RETURN, hangY, vehOf, shipPoints, stoppingDistance, predict, U, G, MAX_ACC } from "../src/physics.js";
 import { handoff, ORBIT_DIFF, PLANET_R } from "../src/orbit.js";
-import { CATCH, FINAL_BASE_Y, PAD_B, PAD_TOP, LEG_DROP, BUILDING } from "../src/model.js";
+import { CATCH, PAD_B, PAD_TOP, LEG_DROP, BUILDING } from "../src/model.js";
 
 const DT = 1 / 120;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const TAP = 0.1; // the autopilot can't switch the thrust button faster than this (seconds)
 
+// the stick: sets the turning rate, easing off near the tilt wanted
+const steerTo = (g, pitch) => {
+  const err = pitch - g.pitch;
+  return Math.abs(err) < 0.2 ? 0 : clamp(-err / 4, -1, 1);
+};
+
 export function fly(mission, diff, { glide = true, burnMargin = 1.25, react = 0, log = false, careful = false } = {}) {
   const g = newGame(mission, diff);
   const tz = mission.target.z;
-  const groundY = mission.id === "descent" ? (FINAL_BASE_Y) * U : (PAD_TOP + LEG_DROP) * U;
+  const groundY = mission.id === "descent" ? hangY(g) * U : (PAD_TOP + LEG_DROP) * U;
   let phase = mission.id === "descent" ? "coast" : "climb", lastLog = -1;
   // a human-ish reaction lag: decisions only refresh every `react` seconds.
   // thr: the throttle wanted (null: engines off); vz: the sideways speed wanted
@@ -31,7 +37,8 @@ export function fly(mission, diff, { glide = true, burnMargin = 1.25, react = 0,
       const p = shipPoints(g), h = p.base[1] - groundY;
       let pitchCmd = g.pitch, thrCmd = null, vzCmd = null;
       if (phase === "coast") {
-        if (glide) {
+        if (vehOf(g).booster) pitchCmd = 0;
+        else if (glide) {
           const path = predict(g, 30, 60), end = path[path.length - 1];
           pitchCmd = -90 + clamp((end[0] - tz) * -0.02, -12, 12);
         }
@@ -61,16 +68,16 @@ export function fly(mission, diff, { glide = true, burnMargin = 1.25, react = 0,
       }
       Object.assign(want, { pitch: pitchCmd, thr: thrCmd, vz: vzCmd });
     }
-    // sideways: the drag leans the ship for the speed wanted
+    // sideways: the stick leans the ship for the speed wanted
     if (want.vz != null) want.pitch = g.pitch < -60 ? 10 : clamp((want.vz - g.vz) * 1.4, -20, 20);
-    // the hands: the drag holds the tilt where it was asked for; the button is
+    // the hands: the stick steers to the tilt wanted; the button is
     // tapped on and off around the throttle wanted
     if (want.thr == null) hand.burn = false;
     else if (g.t >= hand.next) {
       if (hand.burn && g.thr > want.thr + 0.04) { hand.burn = false; hand.next = g.t + TAP; }
       else if (!hand.burn && g.thr < want.thr - 0.04) { hand.burn = true; hand.next = g.t + TAP; }
     }
-    step(g, { burn: hand.burn, drag: want.pitch, left: false, right: false }, DT);
+    step(g, { burn: hand.burn, steer: steerTo(g, want.pitch) }, DT);
     if (log && Math.floor(g.t) !== lastLog) {
       lastLog = Math.floor(g.t);
       console.log(`  t=${g.t.toFixed(0)} ${phase} alt=${(shipPoints(g).base[1]).toFixed(0)} z=${g.z.toFixed(0)} vy=${g.vy.toFixed(1)} vz=${g.vz.toFixed(1)} p=${g.pitch.toFixed(0)} thr=${g.thr.toFixed(2)} fuel=${g.fuel.toFixed(1)}`);
@@ -100,7 +107,9 @@ if (MAIN) {
       console.log(`${m.id}/${dn}: careful + 0.2 s  ${fmt(fly(m, d, { react: 0.2, careful: true }))}`);
       if (m.id === "descent") console.log(`${m.id}/${dn}: no glide steer   ${fmt(fly(m, d, { glide: false }))}`);
     }
-  if (process.argv.includes("--log")) fly(MISSIONS[process.argv[3] || "descent"], DIFFICULTY[process.argv[4] || "pilot"], { log: true });
+  for (const [dn, d] of Object.entries(DIFFICULTY))
+    for (const [n, opts] of [["autopilot", {}], ["0.25 s reactions", { react: 0.25 }], ["careful + 0.2 s", { react: 0.2, careful: true }]]) console.log(`booster/${dn}: ${n} ${fmt(fly(BOOSTER_RETURN, d, opts))}`);
+  if (process.argv.includes("--log")) fly((process.argv[3] === "booster" ? BOOSTER_RETURN : MISSIONS[process.argv[3] || "descent"]), DIFFICULTY[process.argv[4] || "pilot"], { log: true });
 
   // the orbital mission hands the ship to the catch at 2.4 km, anywhere within
   // the landing-error window: check every hand-off can still be caught

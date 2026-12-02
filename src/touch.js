@@ -2,10 +2,10 @@
 // keyboard does, so the game logic doesn't know the difference:
 //   left thumb:   THRUST (hold: the engines light and open up; let go: they close),
 //                 with ⏩ warp just above it while it can be used
-//   right thumb:  drag ⟷ anywhere on the play field to tilt the ship (main.js follows the
+//   right thumb:  slide ⟷ anywhere on the play field to steer (main.js follows the
 //                 pointer), with pause · camera · day/night · restart · menu in the corner
 // Each button tracks its own pointer, so one thumb can hold the thrust while
-// the other drags.
+// the other steers.
 
 const CSS = `
 .touch, .touch body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; overscroll-behavior: none; }
@@ -23,7 +23,7 @@ const CSS = `
 .tc .big.on { background: rgba(30, 37, 66, .85); color: #fff5d6; }
 .tc .warp { position: absolute; left: calc(14px + env(safe-area-inset-left)); bottom: calc(132px + env(safe-area-inset-bottom)); width: 100px; height: 40px; font-size: 13px; }
 
-/* right thumb: drags the ship (anywhere on the field) to tilt it; the label lights up while it does.
+/* right thumb: slides (anywhere on the field) to steer; the label lights up while it does.
    The small buttons sit in the corner beside it; on a narrow phone they wrap rather than crowd the thrust button */
 .tc .side { position: absolute; right: calc(12px + env(safe-area-inset-right)); bottom: calc(14px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; align-items: flex-end; gap: 12px; }
 .tc .tilt { padding: 9px 14px; color: #fff5d6; background: rgba(14, 20, 40, .5); border: 2px dashed #56617f; font-size: 13px; letter-spacing: .1em; white-space: nowrap; }
@@ -66,7 +66,7 @@ export function createTouchControls({ keys, onBurn, onPause, onCamera, onRestart
   root.className = "tc tc-hide";
   root.innerHTML = `
     <div class="side">
-      <div class="tilt">⟷&nbsp; DRAG TO TILT</div>
+      <div class="tilt">⟷&nbsp; SLIDE TO STEER</div>
       <div class="mid">
         <button class="small" data-a="pause" tabindex="-1" aria-label="pause">II</button>
         <button class="small" data-a="camera" tabindex="-1" aria-label="camera distance">CAM</button>
@@ -100,7 +100,7 @@ export function createTouchControls({ keys, onBurn, onPause, onCamera, onRestart
   const actions = { pause: onPause, camera: onCamera, restart: onRestart, menu: onMenu, time: onTime };
   for (const b of root.querySelectorAll("[data-a]")) {
     // a tap, but only if the thumb is still on the button when it lifts: these
-    // sit in the dragging thumb's corner, and a drag on the ship that starts
+    // sit in the steering thumb's corner, and a slide that starts
     // here must not restart the flight
     b.addEventListener("pointerdown", (e) => {
       e.preventDefault();
@@ -127,10 +127,12 @@ export function createTouchControls({ keys, onBurn, onPause, onCamera, onRestart
       if (!on) { for (const r of held) r(); for (const b of root.querySelectorAll(".on")) b.classList.remove("on"); }
       if (!on) document.documentElement.classList.remove("ss-warp");
     },
+    // while the computer flies, the thrust button and the steering label go away
+    setAuto(on) { for (const e of [fill.parentNode, tilt]) e.classList.toggle("tc-hide", !!on); },
     // the throttle (0..1), as the fill inside the thrust button
     setThr(level) { fill.style.height = `${Math.round(level * 100)}%`; },
-    // lights the "drag to tilt" label while the ship is being dragged
-    setDrag(on) { tilt.classList.toggle("on", !!on); },
+    // lights the "slide to steer" label while steering
+    setSteer(on) { tilt.classList.toggle("on", !!on); },
     // the warp button only appears while it can be used; the hint steps up clear of it
     setWarp(on) { warp.classList.toggle("tc-hide", !on); document.documentElement.classList.toggle("ss-warp", !!on); },
     setTime(name) { root.querySelector('[data-a="time"]').textContent = name === "day" ? "☀" : "☾"; },
