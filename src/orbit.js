@@ -13,6 +13,7 @@
 // -90 points prograde (belly down), +90 retrograde.
 
 import { TOWER_H, TOWER_HALF, R as SHIP_R, OLM_TOP, OLM_R, CATCH } from "./model.js";
+import { MISSIONS, THR_UP, THR_DOWN, TURN_ACC } from "./physics.js";
 
 export const PLANET_R = 600; // km
 export const G0 = 0.00981; // km/s²
@@ -44,7 +45,7 @@ export function newOrbitGame(diffKey) {
   return {
     kind: "orbit", diffKey, d, t: 0,
     u: 0, v: PLANET_R + base, vu: 0, vv: 0,
-    pitch: 0, w: 0, thr: 0, lit: false, lowHold: 0,
+    pitch: 0, w: 0, cmd: 0, thr: 0, lit: false, offT: Infinity,
     stage: 1, fuel1: STAGES[1].fuel * d.fuel, fuel2: STAGES[2].fuel * d.fuel,
     fuel1_0: STAGES[1].fuel * d.fuel, fuel2_0: STAGES[2].fuel * d.fuel,
     grounded: true, phase: "pad", swept: 0, prevAng: 90, heat: 0, maxAlt: 0, maxQ: 0, passedMaxQ: false,
@@ -108,25 +109,23 @@ export function local(o) {
   return { y: altOf(o) * 1000, z: CATCH[2] * 25 - down };
 }
 
-// warp: how fast game time runs; turning and throttling stay at real-time speed
+// warp: how fast game time runs; turning and throttling stay at real-time speed.
+// input, as in physics.js: { burn, drag, left, right }
 export function step(o, input, dt, warp = 1) {
   if (o.status !== "flying") return;
   o.t += dt;
+  const real = dt / warp;
   const st = STAGES[o.stage], fuelKey = o.stage === 1 ? "fuel1" : "fuel2";
 
   // throttle, as in the landing game
-  if (input.up && o[fuelKey] > 0) {
-    if (!o.lit) { o.lit = true; o.thr = st.min; o.events.push("ignite"); }
-    o.thr = Math.min(1, o.thr + (0.6 * dt) / warp);
+  if (input.burn && o[fuelKey] > 0) {
+    if (!o.lit) { o.lit = true; o.thr = st.min; if (o.offT > 1.5) o.events.push("ignite"); }
+    o.thr = Math.min(1, o.thr + THR_UP * real);
+  } else if (o.lit) {
+    o.thr -= THR_DOWN * real;
+    if (o.thr <= 0) { o.lit = false; o.thr = 0; }
   }
-  if (input.down && o.lit) {
-    o.thr -= (0.6 * dt) / warp;
-    if (o.thr <= st.min) {
-      o.thr = st.min;
-      o.lowHold += dt / warp;
-      if (o.lowHold > 0.5) { o.lit = false; o.thr = 0; o.events.push("shutdown"); }
-    }
-  } else o.lowHold = 0;
+  o.offT = o.lit ? 0 : o.offT + real;
 
   let thrust = 0;
   if (o.lit) {
@@ -145,18 +144,30 @@ export function step(o, input, dt, warp = 1) {
     }
   }
 
-  // attitude: a rate while held, held relative to the horizon when let go
+  // attitude: the ship turns towards the tilt asked of it and holds it there,
+  // relative to the horizon (the tilt is free to go all the way round)
   const maxRate = o.lit ? 24 : 16;
-  const want = ((input.left ? 1 : 0) - (input.right ? 1 : 0)) * maxRate;
-  o.w += (want - o.w) * Math.min(1, dt / warp / 0.25);
-  if (!o.grounded) o.pitch = wrap(o.pitch + (o.w * dt) / warp); // free to turn all the way round
+  const turning = !!input.left || !!input.right || input.drag != null;
+  if (o.grounded) { o.cmd = o.pitch; o.w = 0; } // nothing is asked of it on the pad
+  else {
+    if (input.drag != null) o.cmd = input.drag;
+    if (input.left) o.cmd += maxRate * real;
+    if (input.right) o.cmd -= maxRate * real;
+    // the nearest way round to a tilt that may have wound past ±180°
+    const err = o.cmd - (o.pitch + 360 * Math.round((o.cmd - o.pitch) / 360));
+    if (Math.abs(err) < 0.1) o.w = 0;
+    else {
+      const want = Math.sign(err) * Math.min(maxRate, Math.sqrt(2 * TURN_ACC * Math.abs(err)));
+      o.w += Math.max(-TURN_ACC * real, Math.min(TURN_ACC * real, want - o.w));
+      o.pitch = wrap(o.pitch + o.w * real);
+    }
+  }
   // after the deorbit, letting go holds the angle to the airflow (not to the
   // horizon), so the belly stays in the flow as the path bends down
-  const turning = input.left || input.right;
   if (o.deorbited && Math.hypot(o.vu, o.vv) > 0.05) {
     const pg = pro(o.u, o.v, o.vu, o.vv);
     if (turning || o.aoaHold === undefined) o.aoaHold = wrap(o.pitch - pg);
-    else o.pitch = wrap(pg + o.aoaHold);
+    else { o.pitch = wrap(pg + o.aoaHold); o.cmd = o.pitch; }
   }
 
   // on the pad until the engines lift the stack
@@ -285,19 +296,25 @@ export function guidePitch(o) {
   return Math.max(-90, Math.min(kick, program, progradePitch(o) - 1.5));
 }
 
-// the hand-off to the landing game: start conditions for the descent mission
+// the hand-off to the landing game: start conditions for the descent mission.
+// The ship arrives over Starbase at the catch mission's own entry speed, slid
+// along its line by the landing error, so the catch is the same flight as the
+// first mission's. (By this point the orbit's own speed is slower and more
+// vertical: a slow ship this far from the tower can't get there and stop.)
+// The sideways speed goes with the distance, so every landing error within
+// the window gives the same time to reach the tower.
 export function handoff(o) {
   const err = PLANET_R * (360 - o.swept) * D2R; // km, + short of the site
-  const a = attitude(o), vr = (o.vu * a.f.ru + o.vv * a.f.rv) * 1000, vt = (o.vu * a.f.tu + o.vv * a.f.tv) * 1000;
+  const s = MISSIONS.descent.start, tz = MISSIONS.descent.target.z, reach = s.z - tz;
+  const z = s.z + Math.max(-1, Math.min(1, err / o.d.window)) * 170;
   return {
     err,
     ok: Math.abs(err) <= o.d.window,
     start: {
-      // centred on the catch mission's own start, so the catch is as fair
-      z: 980 + Math.max(-1, Math.min(1, err / o.d.window)) * 170,
+      z,
       y: HANDOFF_ALT * 1000,
-      vy: Math.max(-150, Math.min(-90, vr)),
-      vz: -Math.max(15, Math.min(50, vt)),
+      vy: s.vy,
+      vz: s.vz * ((z - tz) / reach),
       pitch: -90 + Math.max(-20, Math.min(20, o.pitch + 90)),
     },
   };

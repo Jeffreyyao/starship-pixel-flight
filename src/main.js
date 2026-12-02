@@ -684,9 +684,10 @@ function attractCamera(t, com) {
 }
 
 // The game camera: a steady side view. It looks across the flight plane
-// from +x (turned 20° towards the sea), so ← and → always rotate the ship the
-// way it looks on screen. It leads the ship along its velocity, leans
-// towards the target, pulls back with speed and pulls in for the landing.
+// from +x (turned 20° towards the sea), so dragging the ship, or ← and →,
+// always turns it the way it looks on screen. It leads the ship along its
+// velocity, leans towards the target, pulls back with speed and pulls in for
+// the landing.
 const CAM_DIR = new THREE.Vector3(0.94, 0.13, 0.34).normalize();
 const ZOOMS = [1, 1.55, 0.72], ZOOM_NAMES = ["FOLLOW", "WIDE", "CLOSE"];
 const cam = { focus: new THREE.Vector3(), dist: 8, zoom: 0, snap: true, shake: 0 };
@@ -725,7 +726,16 @@ function gameCamera(g, dt, shipC) {
 }
 
 // ---------------------------------------------------------------- game state
-const keys = { up: false, down: false, left: false, right: false, warp: false };
+// Input: one button for the engines (space, the right mouse button or the
+// on-screen THRUST button), a drag on the ship for its tilt (or ← →), and F
+// (or the on-screen ⏩) to speed up time.
+const keys = { burn: false, left: false, right: false, warp: false, drag: null };
+// every press of the thrust button burns for at least this long, so a tap
+// quicker than a frame (the fine control, with a single button) still registers
+const BURN_PULSE = 0.06;
+let burnPulse = 0;
+const burnDown = () => { keys.burn = true; burnPulse = BURN_PULSE; };
+const flightInput = () => ({ burn: keys.burn || burnPulse > 0, drag: keys.drag, left: keys.left, right: keys.right });
 let mode = "loading", game = null, attractT = 0, endTimer = 0, paused = false, steam = 0, caughtAt = -1, lastTime = 0;
 let ui = null, flapAnim = 0, touchMode = false, touch = null;
 const DT = 1 / 120;
@@ -734,8 +744,10 @@ let acc = 0;
 const MISSION_ORDER = ["descent", "hop", "orbit"];
 const nextMission = (m) => MISSION_ORDER[(MISSION_ORDER.indexOf(m) + 1) % MISSION_ORDER.length];
 let cur = { mission: "descent", diff: "cadet" };
+function setMode(m) { mode = m; document.documentElement.classList.toggle("ss-play", m === "play"); }
 function startGame(missionId, diffId) {
   cur = { mission: missionId, diff: diffId };
+  dragEnd();
   clearTransition();
   resetFacilities();
   attachBooster();
@@ -749,7 +761,7 @@ function startGame(missionId, diffId) {
     game = newGame(MISSIONS[missionId], DIFFICULTY[diffId]);
     game.missionKey = missionId; game.diffKey = diffId;
   }
-  mode = "play";
+  setMode("play");
   paused = false;
   acc = 0;
   steam = 0;
@@ -769,10 +781,11 @@ function startGame(missionId, diffId) {
   touch?.setPaused(false);
   ui.toast({ descent: "ENTRY INTERFACE", hop: "PAD A · READY", orbit: "STARBASE · GO FOR LAUNCH" }[missionId]);
 }
-function togglePause() { paused = !paused; touch?.setPaused(paused); }
+function togglePause() { paused = !paused; dragEnd(); touch?.setPaused(paused); }
 function cycleCamera() { cam.zoom = (cam.zoom + 1) % ZOOMS.length; cam.snap = view === "space"; ui.toast(`CAMERA · ${(view === "space" ? SPACE_ZOOM_NAMES : ZOOM_NAMES)[cam.zoom]}`); }
 function toMenu() {
-  mode = "menu";
+  setMode("menu");
+  dragEnd();
   clearTransition();
   game = null;
   orb = null;
@@ -793,8 +806,7 @@ function toMenu() {
 window.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  const arrows = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" };
-  if (arrows[k] || k === " ") e.preventDefault();
+  if (k === " " || k === "f" || k.startsWith("Arrow")) e.preventDefault();
   if (k === "-" || k === "=" || k === "+") {
     // art-pixel size: chunkier or finer
     state.pixel = Math.max(2, Math.min(10, (state.pixel || state.pixelUsed) + (k === "-" ? -1 : 1)));
@@ -804,8 +816,10 @@ window.addEventListener("keydown", (e) => {
   if (k === "t") return toggleTheme();
   if (mode === "menu") return ui.menuKey(k === "enter" ? "Enter" : k);
   if (mode === "play") {
-    if (arrows[k]) keys[arrows[k]] = true;
-    else if (k === " ") keys.warp = true;
+    if (k === "ArrowLeft") keys.left = true;
+    else if (k === "ArrowRight") keys.right = true;
+    else if (k === " " || k === "ArrowUp") burnDown();
+    else if (k === "f") keys.warp = true;
     else if (k === "p") togglePause();
     else if (k === "c") cycleCamera();
     else if (k === "r") startGame(cur.mission, cur.diff);
@@ -817,37 +831,83 @@ window.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("keyup", (e) => {
-  const arrows = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" };
-  if (arrows[e.key]) keys[arrows[e.key]] = false;
-  if (e.key === " ") keys.warp = false;
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (k === "ArrowLeft") keys.left = false;
+  if (k === "ArrowRight") keys.right = false;
+  if (k === " " || k === "ArrowUp") keys.burn = false;
+  if (k === "f") keys.warp = false;
 });
-window.addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
+window.addEventListener("blur", () => { dragEnd(); keys.burn = keys.left = keys.right = keys.warp = false; });
+
+// Dragging the ship: a drag anywhere on the play field (the ship itself is a
+// small, moving target for a thumb) tilts it by how far the pointer has
+// travelled sideways since it went down: to the right is clockwise, the way
+// it looks on screen. Letting go holds the tilt. The ship turns to it at its
+// own rate, so a dashed guide shows where the nose is heading meanwhile.
+const drag = { id: null, x: 0, base: 0, deg: 0 };
+let burnPtr = null; // the pointer holding the right mouse button
+const canvas = renderer.domElement;
+function dragStart(e) {
+  if (drag.id !== null || mode !== "play" || paused || !(game || orb)) return;
+  const { w, h } = viewportSize();
+  drag.id = e.pointerId;
+  drag.x = e.clientX;
+  drag.base = (game || orb).cmd;
+  drag.deg = 90 / Math.max(200, Math.min(400, 0.5 * Math.min(w, h))); // half the short side of the window is a quarter turn
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+  document.documentElement.classList.add("ss-drag");
+  touch?.setDrag(true);
+}
+function dragMove(e) {
+  if (e.pointerId !== drag.id) return;
+  keys.drag = drag.base - (e.clientX - drag.x) * drag.deg;
+}
+function dragEnd() {
+  if (drag.id === null) return;
+  drag.id = null;
+  keys.drag = null;
+  document.documentElement.classList.remove("ss-drag");
+  touch?.setDrag(false);
+}
+canvas.addEventListener("pointerdown", (e) => {
+  if (mode !== "play") return;
+  if (e.button === 2) { burnPtr = e.pointerId; burnDown(); } // the mouse's thrust button
+  else if (e.button === 0) dragStart(e);
+});
+canvas.addEventListener("pointermove", dragMove);
+for (const ev of ["pointerup", "pointercancel"]) canvas.addEventListener(ev, (e) => {
+  if (e.pointerId === burnPtr) { burnPtr = null; keys.burn = false; }
+  if (e.pointerId === drag.id) dragEnd();
+});
+canvas.addEventListener("lostpointercapture", (e) => { if (e.pointerId === drag.id) dragEnd(); });
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
 // what to tell the pilot right now
 function coach(g) {
   if (g.status !== "flying") return [null];
   const p = shipPoints(g), alt = p.base[1], d = g.diff, tilt = Math.abs(g.pitch);
+  const burn = touchMode ? "hold THRUST" : "hold space";
   if (g.mission.id === "descent") {
     const stop = stoppingDistance(g), burnAt = stop * 1.25 + 160;
     if (!g.lit) {
       if (g.fuel <= 0) return ["OUT OF FUEL", true];
-      if (alt < burnAt) return ["↑ LIGHT THE ENGINES NOW, then ← flip upright", true];
-      if (alt < burnAt + 300) return ["Get ready to light the engines (↑)", false];
-      if (g.t < 9) return ["Belly-flop glide · → nose down to fly farther · ← nose up to fall shorter · space: time warp", false];
+      if (alt < burnAt) return [`${burn} NOW, then drag ← to flip upright`, true];
+      if (alt < burnAt + 300) return [`Get ready to burn (${burn})`, false];
+      if (g.t < 9) return [`Belly-flop glide · drag ⟷ to tilt: nose down (→) flies farther, nose up (←) falls shorter${touchMode ? "" : " · F: time warp"}`, false];
       return ["Line up with the tower (green beam): watch the dotted path on the radar", false];
     }
-    if (g.pitch < -35) return ["← FLIP UPRIGHT", true];
-    if (alt > 260) return ["Burn hard, kill the speed, lean ← to brake your forward drift", false];
+    if (g.pitch < -35) return ["DRAG ← TO FLIP UPRIGHT", true];
+    if (alt > 260) return ["Burn hard · drag ← to brake your forward drift", false];
     const zu = g.z / U;
-    if (Math.abs(zu - CATCH[2]) < 0.4 && alt < 110) return [g.arms < 0.5 ? "CHOPSTICKS CLOSING · ease down onto the arms" : "In the window · come down slowly", false];
-    return [`Slide under the arms (beam) · slow to ≤ ${d.vy} m/s down, ≤ ${d.vh} m/s sideways, ≤ ${d.tilt}° tilt`, false];
+    if (Math.abs(zu - CATCH[2]) < 0.4 && alt < 110) return [g.arms < 0.5 ? "CHOPSTICKS CLOSING · ease off and come down slowly" : "In the window · come down slowly", false];
+    return [`Slide under the arms (beam) · keep it upright · tap the thrust to slow to ≤ ${d.vy} m/s down, ≤ ${d.vh} m/s sideways, ≤ ${d.tilt}° tilt`, false];
   }
-  if (!g.airborne) return ["↑ Throttle up to lift off · hovering takes about 50%", false];
+  if (!g.airborne) return [`${burn} to lift off · hovering takes about 50%: tap it on and off`, false];
   const zu = g.z / U;
-  if (zu < BUILDING.z + 1.2 && alt < (BUILDING.h + 0.6) * U) return ["Climb above the high bay before you lean ← towards pad B", alt < BUILDING.h * U && zu > BUILDING.z - 1.8];
+  if (zu < BUILDING.z + 1.2 && alt < (BUILDING.h + 0.6) * U) return ["Climb above the high bay before you drag ← towards pad B", alt < BUILDING.h * U && zu > BUILDING.z - 1.8];
   if (Math.abs(zu - PAD_B) < 1.6 && alt < 70) return [`Over pad B · settle straight down: ≤ ${d.vy} m/s, ≤ ${d.vh} m/s sideways, ≤ ${d.tilt}°`, false];
-  if (tilt > 25) return ["Too much lean: level out (→) or you'll lose height", true];
-  return ["Lean ← to fly to pad B, lean → to slow down · keep your height", false];
+  if (tilt > 25) return [`Too much lean: drag ${g.pitch > 0 ? "→" : "←"} to level out or you'll lose height`, true];
+  return ["Drag ← to fly to pad B, drag → to slow down · tap the thrust to keep your height", false];
 }
 
 // ---------------------------------------------------------------- shattering
@@ -922,7 +982,7 @@ let orb = null, view = "local", orbWarp = 1, orbPredAt = 0, boosterFree = null;
 const orbInfo = { el: null, err: null, path: [], guide: 0, warp: 1 };
 const D2R = Math.PI / 180;
 const SPACE_ZOOMS = [11, 30, 135], SPACE_ZOOM_NAMES = ["FOLLOW", "WIDE", "MAP"];
-const ORB_EVENTS = { liftoff: "LIFTOFF", staging: "STAGING · BOOSTER SEP", maxq: "MAX-Q", orbit: "ORBIT ACHIEVED", deorbit: "DEORBIT · HEADING HOME", ignite: "IGNITION", shutdown: "ENGINES OFF", flameout: "FLAMEOUT · NO FUEL" };
+const ORB_EVENTS = { liftoff: "LIFTOFF", staging: "STAGING · BOOSTER SEP", maxq: "MAX-Q", orbit: "ORBIT ACHIEVED", deorbit: "DEORBIT · HEADING HOME", ignite: "IGNITION", flameout: "FLAMEOUT · NO FUEL" };
 
 // leaving and re-entering the air: the sky and haze fade into space with
 // altitude, and the switch between the launch view and space is a dissolve
@@ -982,7 +1042,7 @@ function orbitWarp(o) {
   if (o.lit && o.inOrbit) return 1; // the deorbit burn is delicate: real time
   if (o.lit) return 4;
   if (o.deorbited) return alt > 45 ? (keys.warp ? 15 : 5) : 3;
-  if (o.inOrbit) return keys.left || keys.right ? 6 : keys.warp ? 120 : 30; // slow down while turning
+  if (o.inOrbit) return keys.left || keys.right || drag.id !== null ? 6 : keys.warp ? 120 : 30; // slow down while turning
   return keys.warp ? 40 : 10;
 }
 
@@ -1146,9 +1206,11 @@ function frameOrbit(dt, now, draw = true) {
   if (!paused && o.status === "flying") {
     orbWarp = orbitWarp(o);
     let left = dt * orbWarp;
+    const input = flightInput();
+    if (burnPulse > 0) burnPulse -= dt;
     while (left > 1e-9 && o.status === "flying") {
       const h = Math.min(left, o.lit || altOf(o) < ATMO ? 0.03 : 0.25);
-      orbitStep(o, keys, h, orbWarp);
+      orbitStep(o, input, h, orbWarp);
       left -= h;
       if (o.deorbited && altOf(o) < HANDOFF_ALT) break;
     }
@@ -1186,13 +1248,15 @@ function frameOrbit(dt, now, draw = true) {
     else crashFx(groups.root.position.clone(), null, 0);
   }
   if (view === "local") poseOrbitLocal(o, dt, now); else poseOrbitSpace(o, dt, now);
+  askGhost(o.cmd);
+  touch?.setThr(o.lit ? o.thr : 0);
   if (!paused) { if (uAux.value.z >= 0) uAux.value.z += dt; updateShatter(dt); updateTransition(dt); }
   ui.updateOrbit(o, orbInfo);
   const [h, urgent] = paused ? [touchMode ? "PAUSED · tap ▶ to resume" : "PAUSED · P to resume", false] : coachOrbit(o, orbInfo);
   ui.hint(h, urgent);
   if (o.status !== "flying" && !paused && mode === "play") {
     endTimer -= dt;
-    if (endTimer <= 0) { mode = "result"; ui.showResult(orbitSummary(o)); touch?.show(false); }
+    if (endTimer <= 0) { setMode("result"); ui.showResult(orbitSummary(o)); touch?.show(false); }
   }
   if (draw) render(now);
 }
@@ -1201,30 +1265,42 @@ function frameOrbit(dt, now, draw = true) {
 function coachOrbit(o, info) {
   if (o.status !== "flying") return [null];
   const alt = altOf(o), el = info.el, gp = Math.round(info.guide);
-  const diff = ((info.guide - o.pitch + 540) % 360) - 180, off = Math.abs(diff), turn = off < 4 ? "✓" : diff > 0 ? "←" : "→";
+  const diff = ((info.guide - o.pitch + 540) % 360) - 180, off = Math.abs(diff), turn = off < 4 ? "✓" : diff > 0 ? "drag ←" : "drag →";
   const f = attitude(o).f, vr = o.vu * f.ru + o.vv * f.rv;
-  if (o.phase === "pad") return ["↑ Throttle up to lift off · climb straight up: the tower is right beside you", false];
-  if (alt < 0.4) return ["Straight up until you clear the tower · don't lean yet", Math.abs(o.pitch) > 2];
+  const burn = touchMode ? "hold THRUST" : "hold space", tap = touchMode ? "tap THRUST" : "tap space";
+  if (o.phase === "pad") return [`${burn} to lift off · climb straight up: the tower is right beside you`, false];
+  if (alt < 0.4) return ["Straight up until you clear the tower · don't tilt yet", Math.abs(o.pitch) > 2];
   if (!o.inOrbit) {
-    if (o.lit && el.ap < 85) return [`Gravity turn: follow the guide (${gp}°) ${turn} · throttle up${o.stage === 1 ? " · the booster drops off when it runs dry" : ""}`, off > 15];
-    if (vr > 0.015) return [o.lit ? "Apoapsis 85 km+: hold ↓ to cut the engines and coast to the top" : "Coasting up to apoapsis · space: warp · at the top, burn level until PERIAPSIS > 80 km", o.lit && el.ap > 110];
-    return [`At the top: nose level (−90°) ${off > 4 ? turn : "✓"} and ↑ BURN until PERIAPSIS > 80 km`, !o.lit];
+    if (o.lit && el.ap < 85) return [`Gravity turn: follow the guide (${gp}°) ${turn} · keep the thrust on${o.stage === 1 ? " · the booster drops off when it runs dry" : ""}`, off > 15];
+    if (vr > 0.015) return [o.lit ? "Apoapsis 85 km+: let go to cut the engines and coast to the top" : "Coasting up to apoapsis · at the top, drag the nose level and burn until PERIAPSIS > 80 km", o.lit && el.ap > 110];
+    return [`At the top: nose level (−90°) ${off > 4 ? turn : "✓"} and ${burn} until PERIAPSIS > 80 km`, !o.lit];
   }
   if (!o.deorbited) {
     const sw = o.swept;
-    if (sw < 200) return [`In orbit! ${Math.round(sw)}° of 360° round · space: faster warp · deorbit after about 220°`, false];
+    if (sw < 200) return [`In orbit! ${Math.round(sw)}° of 360° round · deorbit after about 220°: drag the nose to retrograde (+90°)`, false];
     const e = info.err;
-    const now = e == null ? "still in orbit" : Math.abs(e) < 3 ? "on target ✓ · cut the engines" : e > 0 ? `${e.toFixed(0)} km short` : `${(-e).toFixed(0)} km long`;
-    return [`DEORBIT: nose retrograde (+90°) ${off > 4 ? turn : "✓"} · ↑ burn at minimum throttle until LANDING ≈ 0 km · now ${now}`, sw > 300];
+    const now = e == null ? "still in orbit" : Math.abs(e) < 3 ? "on target ✓ · let go" : e > 0 ? `${e.toFixed(0)} km short` : `${(-e).toFixed(0)} km long`;
+    return [`DEORBIT: nose retrograde (+90°) ${off > 4 ? turn : "✓"} · ${tap} until LANDING ≈ 0 km · now ${now}`, sw > 300];
   }
   if (o.heat > 0.3) return ["HEAT SHIELD! Turn the belly into the flow", true];
   if (alt > ATMO) return [`Heading home · turn the belly into the flow: pitch ${gp}° ${turn}`, off > 30 && alt < ATMO + 12];
   const e = info.err;
-  return [`Reentry · belly into the flow (${gp}° ${turn}) · ${e == null ? "" : Math.abs(e) < 3 ? "on target ✓" : e > 0 ? `${e.toFixed(0)} km short: → nose down to stretch` : `${(-e).toFixed(0)} km long: ← nose up to shorten`}`, off > 35];
+  return [`Reentry · belly into the flow (${gp}°) ${turn} · ${e == null ? "" : Math.abs(e) < 3 ? "on target ✓" : e > 0 ? `${e.toFixed(0)} km short: drag → nose down to stretch` : `${(-e).toFixed(0)} km long: drag ← nose up to shorten`}`, off > 35];
 }
 
 // ---------------------------------------------------------------- frame
 const comV = new THREE.Vector3();
+// the dashed guide to the tilt asked of the ship: from its centre of mass
+// along where the nose will point once it has turned there
+const ghostCom = new THREE.Vector3(), ghostNose = new THREE.Vector3(), gA = new THREE.Vector3(), gB = new THREE.Vector3();
+let ghostErr = 0; // degrees the ship still has to turn
+function askGhost(cmd) {
+  const o = orb && !game ? orb : null, flying = (o || game).status === "flying";
+  ghostErr = flying ? (o ? ((cmd - o.pitch + 540) % 360) - 180 : cmd - game.pitch) : 0;
+  const q = groups.root.quaternion;
+  ghostCom.set(0, COM_Y, 0).applyQuaternion(q).add(groups.root.position);
+  ghostNose.set(0, 1, 0).applyQuaternion(q).applyAxisAngle(X, THREE.MathUtils.degToRad(ghostErr));
+}
 function render(t) {
   uTime.value = t;
   scene.updateMatrixWorld(true);
@@ -1239,11 +1315,20 @@ function render(t) {
   camera.updateMatrixWorld();
   post.setCamera(camera);
   post.render(renderer, rt.texture, state.quant, state.dither);
+  // the guide only while steering, or after a big swing the ship is still making
+  if (Math.abs(ghostErr) > (drag.id !== null ? 0.5 : 6)) {
+    const { w, h } = viewportSize();
+    gA.copy(ghostCom).project(camera);
+    gB.copy(ghostCom).addScaledVector(ghostNose, 1.15).project(camera);
+    const x0 = ((gA.x + 1) * w) / 2, y0 = ((1 - gA.y) * h) / 2, x1 = ((gB.x + 1) * w) / 2, y1 = ((1 - gB.y) * h) / 2;
+    ui.ghost(x0, y0, (Math.atan2(x1 - x0, y0 - y1) * 180) / Math.PI, Math.hypot(x1 - x0, y1 - y0), 0.35 + 0.55 * Math.min(1, Math.abs(ghostErr) / 20));
+  } else ui.ghost(null);
 }
 
 function frameAttract(dt) {
   attractT += dt;
   if (attractT > T_END) attractT = 0;
+  ghostErr = 0;
   const t = attractT, f = flightState(t);
   comV.fromArray(f.com);
   poseShip(comV.y, comV.z, f.pitch, f.roll);
@@ -1269,10 +1354,12 @@ function frameGame(dt, now, draw = true) {
     const canWarp = g.mission.id === "descent" && !g.lit && shipPoints(g).base[1] > 900 && g.status === "flying";
     touch?.setWarp(canWarp);
     const warp = keys.warp && canWarp ? 3 : 1;
+    const input = flightInput();
+    if (burnPulse > 0) burnPulse -= dt;
     acc += dt * warp;
     while (acc >= DT) {
       const was = g.status;
-      physicsStep(g, keys, DT);
+      physicsStep(g, input, DT);
       acc -= DT;
       if (was === "flying" && g.status !== "flying") {
         endTimer = g.status === "crashed" ? 2.2 : 1.8;
@@ -1288,7 +1375,7 @@ function frameGame(dt, now, draw = true) {
         break;
       }
     }
-    for (const ev of g.events.splice(0)) ui.toast({ ignite: "IGNITION", shutdown: "ENGINES OFF", flameout: "FLAMEOUT · NO FUEL" }[ev] || ev);
+    for (const ev of g.events.splice(0)) ui.toast({ ignite: "IGNITION", flameout: "FLAMEOUT · NO FUEL" }[ev] || ev);
   }
 
   // pose
@@ -1302,6 +1389,8 @@ function frameGame(dt, now, draw = true) {
   setFlaps(fwd, fwd, aft, aft);
   // once the chopsticks have broken, they stay where they broke
   if (!armFreeze) setArms(g.mission.id === "descent" ? g.arms : 0.85, bounce);
+  askGhost(g.cmd);
+  touch?.setThr(g.lit ? g.thr : 0);
 
   scene.updateMatrixWorld(true);
   groups.ship.localToWorld(tmpV.copy(engLocal));
@@ -1336,7 +1425,7 @@ function frameGame(dt, now, draw = true) {
 
   if (g.status !== "flying" && endTimer > 0 && !paused) {
     endTimer -= dt;
-    if (endTimer <= 0) { mode = "result"; ui.showResult(g); touch?.show(false); }
+    if (endTimer <= 0) { setMode("result"); ui.showResult(g); touch?.show(false); }
   }
   if (draw) render(now);
 }
@@ -1393,6 +1482,7 @@ const enableTouch = () => {
   document.documentElement.classList.add("touch");
   touch = createTouchControls({
     keys,
+    onBurn: () => { burnPulse = BURN_PULSE; },
     onPause: () => mode === "play" && togglePause(),
     onCamera: () => mode === "play" && cycleCamera(),
     onRestart: () => (game || orb) && startGame(cur.mission, cur.diff),
@@ -1412,7 +1502,7 @@ if (auto && MISSIONS[auto]) startGame(auto, params.get("diff") === "pilot" ? "pi
 // animation frames (which stop when the tab is hidden)
 let vnow = 0;
 const tick = async (seconds, held = {}) => {
-  Object.assign(keys, { up: false, down: false, left: false, right: false, warp: false }, held);
+  Object.assign(keys, { burn: false, left: false, right: false, warp: false, drag: null }, held);
   const n = Math.max(1, Math.round(seconds * 60));
   const run = (d, draw) => (mode === "menu" ? frameAttract(d) : (orb && !game ? frameOrbit : frameGame)(d, vnow, draw));
   for (let i = 0; i < n; i++) { vnow += 1 / 60; run(1 / 60, i >= n - 1); }

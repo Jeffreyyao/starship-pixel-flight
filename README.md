@@ -1,6 +1,6 @@
 # Starship: Pixel Flight
 
-Fly Starship yourself, with the arrow keys, in a browser. Everything is real 3D, drawn as crisp pixel art: Gaussian splats with a small palette and dark outlines.
+Fly Starship yourself, in a browser: drag the ship to tilt it and hold one button to burn. Everything is real 3D, drawn as crisp pixel art: Gaussian splats with a small palette and dark outlines.
 
 ## Play
 
@@ -27,7 +27,7 @@ Open the address Vite prints. Requires Node 20.19+ (22.12+ on the 22 line) and a
   3. Burn until apoapsis reaches about 90 km, coast to the top, then burn level until periapsis passes 80 km.
   4. About three quarters of the way round, turn retrograde and burn at minimum throttle until the predicted landing error reads about 0 km.
   5. Reenter with the black heat shield (belly) facing the airflow. Changing the angle of attack stretches or shortens the glide.
-  6. Below 2.4 km you're over Starbase for the same belly-flop, flip and catch as the first mission, plus an orbit bonus.
+  6. Below 2.4 km you're over Starbase for the same belly-flop, flip and catch as the first mission, plus an orbit bonus. The ship arrives at the first mission's entry speed, slid along its line by your landing error: how far off you come down sets how far from the tower the catch starts.
 
   The planet is scaled down (600 km radius) so an orbit takes about half an hour of game time, and time warp runs automatically on the quiet stretches.
 
@@ -37,20 +37,26 @@ Open the address Vite prints. Requires Node 20.19+ (22.12+ on the 22 line) and a
 
 ## Controls
 
+There are only two of them.
+
+- **Drag the ship to tilt it.** Press on the ship (or anywhere on the play field: the ship is a small, moving target for a thumb) and drag sideways. Dragging right turns the nose clockwise, the way it looks on screen; dragging left turns it the other way. Let go and the ship holds its tilt. It turns to the tilt you asked for at its own rate (faster with the engines lit), and a dashed guide shows where the nose is heading meanwhile. A drag of about 400 px is a quarter turn on a desktop window, 200 px on a phone.
+- **Hold to burn.** Hold the button and the engines light at 40% and open up to full in about a second. Let go and they throttle back to off a little faster than they opened: about a second from full. Hold longer for more thrust; tap for a nudge. Hovering (about 50%) is a rhythm of holding and letting go, and short taps get you below the 40% minimum a Raptor can hold.
+
 | Key | |
 |---|---|
-| ↑ / ↓ | light the engines and throttle up / down (40% minimum; hold ↓ there to cut them) |
-| ← / → | pitch the nose left / right; let go and the ship holds its attitude |
-| space | time warp while gliding high up, or faster warp in orbit |
+| drag | tilt the ship (the right mouse button also burns) |
+| space or ↑ | hold to burn |
+| ← / → | walk the tilt, for keyboard players |
+| F | time warp while gliding, or faster warp in orbit |
 | C | camera distance: follow, wide, close (in space: follow, wide, map) |
 | T | day or night (also on the menu; remembered) |
 | - / = | chunkier / finer pixels |
 | P · R · esc | pause · restart · menu |
 | 1 · 2 · 3 · D · ⏎ | in the menu: pick a mission, toggle difficulty, launch |
 
-**On a phone or tablet** the game shows on-screen buttons that work like the keys: ← → (pitch) under the left thumb, ↑ ↓ (throttle) under the right, ⏩ WARP while gliding, and pause · camera · day/night · restart · menu in the middle. Hold a button the way you'd hold the key; both thumbs work at once. Landscape gives the widest view. Add `?touch=1` to the address to show the buttons on a desktop.
+**On a phone or tablet** the left thumb holds a round **THRUST** button in the bottom left corner, whose orange fill rises with the throttle; ⏩ WARP sits just above it while it can be used. The right thumb drags anywhere on the play field to tilt the ship (a **⟷ DRAG TO TILT** label lights up while you do), and pause · camera · day/night · restart · menu run along the bottom right, in that thumb's corner. Both thumbs work at once. Landscape gives the widest view. Add `?touch=1` to the address to show the controls on a desktop.
 
-The flight is planar, so ← and → always turn the ship the way it looks on screen. The side radar (bottom left) shows where you'll end up if nothing changes, and the green beam marks the target. In the orbital flight it becomes an orbit map, and the telemetry shows apoapsis, periapsis, the guide pitch, both stages' fuel, the predicted landing error and the heat shield.
+The flight is planar, so the ship always turns the way you drag it. The side radar (bottom left) shows where you'll end up if nothing changes, and the green beam marks the target. In the orbital flight the radar becomes an orbit map, and the telemetry shows apoapsis, periapsis, the guide pitch, both stages' fuel, the predicted landing error and the heat shield.
 
 ## How it's built
 
@@ -61,7 +67,7 @@ src/
   orbit.js       the orbital flight: launch, staging, orbit, deorbit, reentry, hand-off
   shatter.js     facilities breaking into their members on a crash: rigid bodies, no three.js
   ui.js          menu, telemetry, side radar, hints, result card
-  touch.js       on-screen buttons for phones and tablets
+  touch.js       on-screen controls for phones and tablets: the thrust button, warp, the menu row
   model.js       Starship, Super Heavy, the tower and arms, pads, high bay, ground, as SDF shapes
   earth.js       the planet from orbit: surface, clouds and atmosphere
   flight.js      the scripted catch that plays behind the menu
@@ -83,7 +89,7 @@ tools/
 - **Space.** Above 6 km the view switches to the planet, drawn as splats lit by the sun: oceans with a glint, land, deserts, ice, city lights on the night side and a warm band at sunset, under a cloud shell and an atmosphere glow at the limb. The ship is drawn far larger than the planet's scale, as space games usually do.
 - **Breaking up.** Each facility is sampled into surfels that know their member: a column section, a lattice bar, a mount leg, a wall panel. On a crash the CPU simulates the members as rigid bodies (`src/shatter.js`): the joints near the impact give way and throw their bars clear, whatever stands above tips over as one piece until the crushed joint lets go, then falls and breaks apart on landing. A loose member is a handful of points on its surface, moved as particles and pulled back onto its best-fitting rigid shape each step, so bars tumble and come to rest on the ground. Each frame the members' positions and rotations go to the GPU in a small table and a shader poses every surfel by its member.
 - **The pixel pass** draws the splats as hard discs at twice the art resolution. Each 2×2 block becomes one pixel, which takes the palette colour most of its samples chose, and silhouette pixels get a darker outline.
-- **The physics is planar and pure.** It covers gravity, drag across and along the hull (a belly-flop falls at about 85 m/s and tilting it glides), thrust up to 2 g (hover at about 50%), a 40% minimum throttle, wind gusts and fuel.
+- **The physics is planar and pure.** It covers gravity, drag across and along the hull (a belly-flop falls at about 85 m/s and tilting it glides), thrust up to 2 g (hover at about 50%), a 40% minimum throttle, wind gusts and fuel. The tilt you ask for by dragging is a commanded attitude: the ship turns towards it at its rate limit (50°/s with the engines lit, 30°/s without) and stops on it without overshoot. The one thrust button ramps the throttle up at 0.7 per second and back down at 0.8.
 
 ### Tuning the difficulty
 
@@ -91,13 +97,19 @@ tools/
 npm run tune
 ```
 
-Flies each mission and difficulty with an autopilot that can only press the arrow keys: perfectly, with 0.25 s reactions, and with a careful final approach. Cadet should succeed comfortably and Pilot only when flown carefully. Mission and difficulty numbers live at the top of `src/physics.js`.
+Flies each mission and difficulty with an autopilot that has only what a player has: a drag that sets the tilt, and the one thrust button, which it taps on and off around the throttle it wants, no faster than a person can. It flies perfectly, with 0.25 s reactions, and with a careful final approach. Every run should succeed on Cadet and on Pilot; Pilot on tight fuel. Mission and difficulty numbers live at the top of `src/physics.js`.
+
+```bash
+node tools/tune.mjs --handoff
+```
+
+Flies the catch from each hand-off the orbital mission can produce, from one edge of the landing-error window to the other, fast and carefully. Most should be caught: the careful approach from anywhere but the edges of the window, the fast approach from nearer the middle.
 
 ```bash
 node tools/tune-orbit.mjs
 ```
 
-Does the same for the orbital flight, cleanly and sloppily (0.3 s reactions and a wobbly gravity turn), and reports how close to Starbase each run hands over. The numbers are at the top of `src/orbit.js`.
+Does the same for the orbital flight, cleanly and sloppily (0.3 s reactions and a wobbly gravity turn), reports how close to Starbase each run hands over, and then flies the catch from there. `--sweep` deorbits at every angle from 180° to 320°. The numbers are at the top of `src/orbit.js`.
 
 ```bash
 node tools/tune-shatter.mjs

@@ -2,7 +2,8 @@
 // difficulty can be tuned headlessly (tools/starship-tune.mjs).
 //
 // The flight is planar: the ship moves in the y–z plane (x = 0) and pitches
-// about x, so arrow keys map one-to-one onto what the side camera shows.
+// about x, so tilting it (a drag on the ship, or ← →) maps one-to-one onto
+// what the side camera shows.
 // Units here are metres and seconds; the renderer divides by U.
 //
 // Pitch: 0° upright, -90° belly-down with the nose towards -z (screen right),
@@ -17,6 +18,10 @@ export const U = 25; // metres per scene unit
 export const G = 9.81;
 export const MAX_ACC = 2.0 * G; // thrust at 100%: hovering takes ~50%
 export const MIN_THR = 0.4; // Raptors can't throttle below this
+export const THR_UP = 0.7; // throttle per second while the button is held: minimum to full in under a second
+export const THR_DOWN = 0.8; // per second once it's let go, a little faster than they open: full to off in 1.25 s
+export const TURN_ACC = 240; // deg/s²: how quickly the ship spins up to, and stops at, its turning rate
+const PITCH_MIN = -130, PITCH_MAX = 60;
 const CN = 0.00136; // drag across the hull (belly-flop terminal ≈ 85 m/s)
 const CA = 0.0005; // drag along the hull
 const SHIP_LEN = 2.0 * U;
@@ -54,8 +59,8 @@ export function newGame(mission, diff) {
   const s = mission.start, fuel = mission.fuel * diff.fuel;
   return {
     mission, diff, t: 0,
-    z: s.z, y: s.y, vz: s.vz, vy: s.vy, pitch: s.pitch, w: 0,
-    thr: 0, lit: false, lowHold: 0, fuel, fuel0: fuel,
+    z: s.z, y: s.y, vz: s.vz, vy: s.vy, pitch: s.pitch, w: 0, cmd: s.pitch,
+    thr: 0, lit: false, offT: Infinity, fuel, fuel0: fuel, // offT: seconds since the engines last ran, so the first light is always news
     grounded: !!s.grounded, airborne: !s.grounded, maxAlt: 0,
     arms: 0.85, pinPrev: Infinity,
     status: "flying", reason: "", result: null, boomAt: null, events: [],
@@ -116,7 +121,10 @@ function finish(g, status, reason, offsetM) {
   g.vy = g.vz = g.w = 0;
 }
 
-// one fixed step. input: { up, down, left, right }
+// one fixed step. input: { burn, drag, left, right }
+//   burn   the thrust button is held
+//   drag   the tilt asked for by a drag on the ship (degrees), or null
+//   left, right   walk the tilt at the ship's full turning rate
 export function step(g, input, dt) {
   if (g.status !== "flying") {
     // caught: the arms finish closing; nothing else moves
@@ -126,32 +134,40 @@ export function step(g, input, dt) {
   g.t += dt;
   const d = g.diff;
 
-  // ---- throttle: ↑ lights the engines at the minimum and opens up; ↓ closes
-  //      down to the minimum, and held there for half a second shuts them off
-  if (input.up && g.fuel > 0) {
-    if (!g.lit) { g.lit = true; g.thr = MIN_THR; g.events.push("ignite"); }
-    g.thr = Math.min(1, g.thr + 0.75 * dt);
+  // ---- throttle: hold the button and the engines light at the minimum and
+  //      open up to full; let go and they close again, a little faster than they opened
+  if (input.burn && g.fuel > 0) {
+    if (!g.lit) { g.lit = true; g.thr = MIN_THR; if (g.offT > 1.5) g.events.push("ignite"); }
+    g.thr = Math.min(1, g.thr + THR_UP * dt);
+  } else if (g.lit) {
+    g.thr -= THR_DOWN * dt;
+    if (g.thr <= 0) { g.lit = false; g.thr = 0; }
   }
-  if (input.down && g.lit) {
-    g.thr -= 0.75 * dt;
-    if (g.thr <= MIN_THR) {
-      g.thr = MIN_THR;
-      g.lowHold += dt;
-      if (g.lowHold > 0.5) { g.lit = false; g.thr = 0; g.events.push("shutdown"); }
-    }
-  } else g.lowHold = 0;
+  g.offT = g.lit ? 0 : g.offT + dt; // a quick re-light while hovering isn't news
   if (g.lit) {
     g.fuel -= g.thr * dt;
     if (g.fuel <= 0) { g.fuel = 0; g.lit = false; g.thr = 0; g.events.push("flameout"); }
   }
   const thrust = g.lit ? g.thr * MAX_ACC : 0;
 
-  // ---- attitude: arrows set a rotation rate, letting go holds attitude.
+  // ---- attitude: the ship turns towards the tilt asked of it and holds it
+  //      there. A drag sets it outright; ← → walk it at the ship's full rate.
   //      Gimballed engines turn the ship faster than the flaps alone.
   const maxRate = g.lit ? 50 : 30;
-  const want = ((input.left ? 1 : 0) - (input.right ? 1 : 0)) * maxRate;
-  g.w += (want - g.w) * Math.min(1, dt / 0.22);
-  if (!g.grounded) g.pitch = Math.max(-130, Math.min(60, g.pitch + g.w * dt));
+  if (g.grounded) { g.cmd = g.pitch; g.w = 0; } // nothing is asked of it on the ground
+  else {
+    if (input.drag != null) g.cmd = Math.max(PITCH_MIN, Math.min(PITCH_MAX, input.drag));
+    if (input.left) g.cmd = Math.min(PITCH_MAX, g.cmd + maxRate * dt);
+    if (input.right) g.cmd = Math.max(PITCH_MIN, g.cmd - maxRate * dt);
+    const err = g.cmd - g.pitch;
+    if (Math.abs(err) < 0.1) g.w = 0;
+    else {
+      // eases in and out of the turn, so it never overshoots the tilt asked for
+      const want = Math.sign(err) * Math.min(maxRate, Math.sqrt(2 * TURN_ACC * Math.abs(err)));
+      g.w += Math.max(-TURN_ACC * dt, Math.min(TURN_ACC * dt, want - g.w));
+      g.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, g.pitch + g.w * dt));
+    }
+  }
 
   // ---- forces
   const alt = shipPoints(g).base[1];
