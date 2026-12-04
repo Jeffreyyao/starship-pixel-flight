@@ -50,16 +50,18 @@ Open the address Vite prints. Requires Node 20.19+ (22.12+ on the 22 line) and a
 
 There are only two of them.
 
-- **Steer left or right.** Use ← → (or A D), or press anywhere and slide sideways: a small stick appears there, and sliding further steers harder. Right turns the nose clockwise, the way it looks on screen. Let go and the turn stops and the ship holds its tilt: straightening up is your job.
+- **Steer left or right.** Use ← →, or press anywhere and slide sideways: a small stick appears there, and sliding further steers harder. Right turns the nose clockwise, the way it looks on screen. Let go and the turn stops and the ship holds its tilt: straightening up is your job.
 - **Hold to burn.** Hold the button and the engines light at 40% and open up to full in about a second. Let go and they throttle back to off a little faster than they opened: about a second from full. Hold longer for more thrust; tap for a nudge. Hovering (about 50%) is a rhythm of holding and letting go, and short taps get you below the 40% minimum a Raptor can hold.
 
 | Key | |
 |---|---|
 | press and slide | steer (the right mouse button also burns) |
-| space or ↑ | hold to burn |
-| ← / → or A / D | steer |
+| space | hold to burn |
+| ← / → | steer |
+| W / S | swing the view up over the ship or down beneath it |
+| A / D | swing the view round to either side of the ship (up to 70°) |
 | F | time warp while gliding, or faster warp in orbit |
-| C | camera distance: follow, wide, close (in space: follow, wide, map) |
+| C | camera distance: follow, wide, close (in space: follow, wide, map); also recentres the view |
 | T | day or night (also on the menu; remembered) |
 | - / = | chunkier / finer pixels |
 | P · R · esc | pause · restart · menu |

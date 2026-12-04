@@ -11,12 +11,12 @@
 
 import * as THREE from "three";
 import { SparkRenderer, SplatMesh, dyno } from "@sparkjsdev/spark";
-import { buildShip, buildSite, buildGround, buildBooster, BOOSTER_H, M, MAT_SCALE, COM_Y, ENGINES, CATCH, ARM_Y, ARM_TOP, TOWER_H, BUILDING, PAD_A, PAD_B, PAD_R, OLM_R, OLM_TOP } from "./model.js";
+import { buildShip, buildSite, buildGround, buildBooster, BOOSTER_H, M, MAT_SCALE, COM_Y, ENGINES, CATCH, ARM_Y, ARM_TOP, TOWER_H, BUILDING, PAD_A, PAD_B, PAD_R, PAD_TOP, OLM_R, OLM_TOP, shoreAt, duneHeight } from "./model.js";
 import { autopilot, boosterTank, boosterLeft, LIFTOFF_T, newOrbitGame, step as orbitStep, altOf, elements, guidePitch, reentryPitch, landingError, predictPath, handoff, attitude, local as orbitLocal, ORBIT_DIFF, ATMO, HANDOFF_ALT, MU } from "./orbit.js";
 import { buildEarth, EARTH_R, KM } from "./earth.js";
 import { flightState, T_CATCH, T_END, T_IGNITE, smooth, lerp } from "./flight.js";
 import { MISSIONS, DIFFICULTY, newGame, step as physicsStep, shipPoints, stoppingDistance, vehOf, hangY, BOOSTER_RETURN, U } from "./physics.js";
-import { newShatter, stepShatter, shatterTransforms } from "./shatter.js";
+import { newShatter, newShipWreck, stepShatter, shatterTransforms } from "./shatter.js";
 import { createUI } from "./ui.js";
 import { createTouchControls, isTouchDevice } from "./touch.js";
 import { hexToRgb, mulberry32 } from "./engine/noise.js";
@@ -110,6 +110,8 @@ const uAux = dyno.dynoVec4(new THREE.Vector4(0, CATCH[2], -1, 0)); // steam x, s
 const uBoom = dyno.dynoVec3(new THREE.Vector3()); // explosion centre
 const uEx = dyno.dynoVec4(new THREE.Vector4(0, 1, 0, 0)); // sun direction (in space), booster throttle
 const uSpace = dyno.dynoFloat(0); // 0..1: how far the haze has faded into space on the way up
+const uPlume = dyno.dynoVec4(new THREE.Vector4()); // nozzle gimbal, wake bend, ignition surge, vacuum expansion
+const uJet = dyno.dynoVec2(new THREE.Vector2()); // integrated exhaust phase, lateral roll bend
 
 const glslRamp = (name, hexes) => `
 vec3 ${name}(float l) {
@@ -159,7 +161,7 @@ const shadeFx = () =>
     vec3 p = ${g}.center;
     int m = int(floor(${g}.rgba.r * ${MAT_SCALE.toFixed(1)} + 0.5));
     float det = ${g}.rgba.g, ao = ${g}.rgba.b, t = ${i.t};
-    float engk = ${i.fx}.x, thr = ${i.fx}.y, plasma = ${i.fx}.w;
+    float engk = ${i.fx}.x, thr = max(${i.fx}.y, ${i.ex}.w), plasma = ${i.fx}.w;
 
     bool day = DAYV > 0.5;
     vec3 key = SS_KEY;
@@ -233,23 +235,67 @@ const shadeFx = () =>
     ${g}.rgba = vec4(col, 1.0);
   }`);
 
-// The plume: splats stream out of the three sea-level bells (ship space).
+// The ship's plume: three sea-level Raptors whose length, width, shock diamonds
+// and colour shift with thrust, gimballing at the bells and dragging in a
+// curved arc behind turns, tilt and crosswind (ship space).
 const plumeFx = () =>
   fx((i, g) => `{
     float id = float(${g}.index), thr = ${i.fx}.y, t = ${i.t};
-    vec4 r = ss_hash41(id + 3.0);
-    vec3 e = SS_ENG[int(mod(id, 3.0))];
-    float c = fract(t * 2.6 * (0.8 + 0.4 * r.x) + r.y);
-    float len = 0.95 * thr * (0.86 + 0.14 * sin(t * 37.0 + r.z * 6.0));
-    float a = r.z * 6.2832, rad = (0.008 + c * 0.06) * sqrt(r.w);
-    vec3 p = e + vec3(cos(a) * rad, -0.01 - c * len, sin(a) * rad);
-    float diamonds = 0.12 * sin(c * 38.0);
-    ${g}.center = p;
-    ${g}.scales = vec3(0.011 + 0.022 * c);
-    float keep = step(c, 1.0 - 0.55 * r.x) * step(0.02, thr);
-    ${g}.rgba = vec4(ss_warm(1.0 - c * 1.05 + diamonds), keep);
-    if (keep < 0.5) ${g}.scales = vec3(0.0);
-  }`);
+    float gimbal = ${i.plm}.x, bend = ${i.plm}.y, surge = ${i.plm}.z, vac = ${i.plm}.w;
+    float jp = ${i.jet}.x, bendX = ${i.jet}.y;
+    if (thr < 0.015) { ${g}.scales = vec3(0.0); ${g}.rgba = vec4(0.0); }
+    else {
+      vec4 r = ss_hash41(id + 3.0);
+      vec3 e = SS_ENG[int(mod(id, 3.0))];
+      float p01 = clamp((thr - 0.35) / 0.65, 0.0, 1.0); // 0 at min throttle .. 1 at full thrust
+      float spool = clamp(thr / 0.4, 0.0, 1.0); // < 1 while lighting or shutting down
+      bool spark = id >= 780.0;
+      float c = fract(jp * (spark ? 1.35 : 0.82 + 0.36 * r.x) + r.y);
+
+      // length grows nonlinearly with thrust, flares on ignition, flickers more when low
+      float flick = 1.0 + (0.16 - 0.07 * p01) * sin(t * 39.0 + r.z * 6.28) + 0.06 * sin(t * 67.0 + id);
+      float baseLen = (0.26 + 1.02 * pow(thr, 1.25) + 0.24 * vac * thr + 0.22 * max(surge, 0.0)) * flick;
+      float len = baseLen * (spark ? 1.28 : 1.0);
+
+      // Mach shock diamonds: tighter at low throttle, crisp at full thrust, fading in vacuum
+      float shock = sin(c * (3.2 + 3.6 * p01) * 6.2832 - 0.5) * (1.0 - c) * (0.3 + 0.7 * p01) * (1.0 - 0.8 * vac) * spool;
+
+      // three slender needles at low thrust; wide braided column at full thrust / in vacuum
+      float merge = mix(1.0, 0.52, c * p01);
+      float coneW = mix(0.013 + 0.025 * c, 0.019 + (0.068 + 0.11 * vac + 0.036 * max(surge, 0.0)) * pow(c, 0.78), p01) * (0.45 + 0.55 * spool);
+      coneW *= 1.0 - 0.18 * shock * (1.0 - r.w * 0.4);
+      float a = r.z * 6.2832, rad = coneW * (spark ? 0.35 + 0.9 * r.w : sqrt(r.w));
+
+      // curved spine: gimbal angle at the bell + downstream drag (outer sheath trails more)
+      float s = c * len;
+      float k = bend * (spark ? 1.28 : 0.78 + 0.54 * r.w);
+      float a0 = gimbal, a1 = a0 + k * s;
+      float dy = abs(k) < 1e-3 ? -s * cos(a0) : -(sin(a1) - sin(a0)) / k;
+      float dz = abs(k) < 1e-3 ? s * sin(a0) + 0.5 * k * s * s : -(cos(a1) - cos(a0)) / k;
+      float dx = 0.5 * bendX * s * s;
+      vec3 N = vec3(0.0, sin(a1), cos(a1));
+      float whip = (0.006 + 0.026 * c * c) * (0.45 + 0.9 * abs(bend) + (1.0 - p01) * 0.5) * sin(jp * 3.6 - c * 10.0 + r.z * 6.28);
+      vec3 p = e * merge + vec3(dx + cos(a) * rad, -0.008 + dy, dz) + N * (sin(a) * rad + whip);
+
+      // colour: warm amber/red when throttled low; white-gold core + Mach diamonds
+      // + faint violet methalox sheath at high power
+      float core = 1.0 - sqrt(r.w);
+      float maxC = spark ? 0.55 + 0.45 * p01 : 1.0 - (0.58 - 0.16 * p01) * r.x;
+      float keep = step(c, maxC) * step(0.015, thr);
+      float heat = (0.50 + 0.54 * pow(thr, 0.85) + 0.18 * max(surge, 0.0)) * (1.0 - c * (1.14 - 0.26 * p01))
+                 + 0.22 * core * (1.0 - c * 0.6) + 0.18 * shock;
+      vec3 col = ss_warm(clamp(heat, 0.0, 1.0));
+      col = mix(col, ss_plasma(0.62 + 0.35 * core), p01 * (1.0 - core) * smoothstep(0.42, 0.04, c) * (1.0 - 0.5 * vac) * 0.40);
+
+      float taper = smoothstep(maxC + 0.08, maxC * 0.45, c);
+      float sc = spark
+        ? (0.007 + 0.008 * r.x) * (0.5 + 0.5 * spool)
+        : (0.009 + (0.014 + 0.016 * p01 + 0.014 * vac) * c) * (0.55 + 0.45 * spool) * (0.65 + 0.35 * taper);
+      ${g}.center = p;
+      ${g}.scales = vec3(sc * keep);
+      ${g}.rgba = vec4(col, keep);
+    }
+  }`, { plm: ["vec4", uPlume], jet: ["vec2", uJet] });
 
 // Reentry plasma flowing around the belly (ship space).
 const plasmaFx = () =>
@@ -262,7 +308,7 @@ const plasmaFx = () =>
     float rad = 0.2 + 0.03 * r.w + 0.06 * c;
     ${g}.center = vec3(cos(th) * rad, 0.08 + r.w * 1.82, sin(th) * rad - 0.02);
     ${g}.scales = vec3(0.012 + 0.012 * (1.0 - c));
-    float keep = step(r.x * 0.9 + c * 0.5, pl * 1.2);
+    float keep = step(r.x * 0.9 + c * 0.5, pl * 1.2) * step(0.01, pl);
     ${g}.rgba = vec4(ss_plasma(1.0 - c * 0.9), keep);
     if (keep < 0.5) ${g}.scales = vec3(0.0);
   }`);
@@ -277,29 +323,91 @@ const steamFx = () =>
     vec3 p = vec3(${i.aux}.x + cos(a) * rad, 0.04 + c * (0.12 + 0.55 * r.w) * (0.4 + c), ${i.aux}.y + sin(a) * rad);
     ${g}.center = p;
     ${g}.scales = vec3(0.025 + 0.075 * c);
-    float keep = step(r.w * 0.85 + c * 0.25, dust);
+    float keep = step(r.w * 0.85 + c * 0.25, dust) * step(0.01, dust);
     vec3 col = mix(ss_conc(0.95 - 0.55 * c), ss_warm(0.55 - 0.2 * c), clamp(engk * 1.4 * (1.0 - c), 0.0, 1.0));
     col = mix(col, SS_BG, smoothstep(${i.fog}.x, ${i.fog}.y, length(p - ${i.cam})) * 0.85);
     ${g}.rgba = vec4(col, keep);
     if (keep < 0.5) ${g}.scales = vec3(0.0);
   }`);
 
-// A crash: a fireball that blooms, then rolls up into smoke (world space).
+// A crash: ballistic sparks, a ground blast ring, a multi-lobe methalox
+// fireball that rises and thins into lit steam/smoke, and wisps off the wreck.
 const boomFx = () =>
   fx((i, g) => `{
     float id = float(${g}.index), age = ${i.aux}.z;
-    vec4 r = ss_hash41(id + 23.0);
-    vec3 dir = normalize(vec3(r.x - 0.5, r.y * 0.9 - 0.25, r.z - 0.5) + 1e-3);
-    float reach = (0.35 + 1.4 * r.w) * (1.0 - exp(-age * 2.4));
-    vec3 p = ${i.boom} + dir * reach + vec3(0.0, age * age * 0.05 * (0.5 + r.x) + age * 0.18 * r.y, 0.0);
-    p.y = max(p.y, 0.03);
-    float hot = clamp(1.0 - age * 0.55 - r.x * 0.3, 0.0, 1.0);
-    vec3 col = hot > 0.05 ? ss_warm(0.25 + hot * 0.8) : ss_tower(0.25 + 0.4 * r.y);
-    float keep = step(0.0, age) * step(age * 0.11 + r.z * 0.5, 1.0);
-    ${g}.center = p;
-    ${g}.scales = vec3((0.03 + 0.07 * r.x) * (0.5 + min(age, 2.0) * 0.6) * keep);
-    col = mix(col, SS_BG, smoothstep(${i.fog}.x, ${i.fog}.y, length(p - ${i.cam})) * 0.8);
-    ${g}.rgba = vec4(col, keep);
+    if (age < 0.0) { ${g}.scales = vec3(0.0); ${g}.rgba = vec4(0.0); }
+    else {
+      vec4 r = ss_hash41(id + 23.0);
+      bool inSpace = ${i.fog}.x > 1000.0;
+      if (id < 220.0) {
+        // glowing embers flung out on ballistic arcs, bouncing once on the ground
+        vec3 dir = normalize(vec3(r.x - 0.5, 0.2 + 0.95 * r.y, r.z - 0.5));
+        float sp = 1.4 + 3.4 * r.w, grav = inSpace ? 0.0 : 2.5;
+        float life = 0.55 + 1.55 * fract(r.x * 3.7 + r.z);
+        vec3 v0 = dir * sp;
+        vec3 p = ${i.boom} + v0 * age - vec3(0.0, 0.5 * grav * age * age, 0.0);
+        if (!inSpace && p.y < 0.02 && grav > 0.0) {
+          float tb = (v0.y + sqrt(max(0.0, v0.y * v0.y + 2.0 * grav * max(0.0, ${i.boom}.y - 0.02)))) / grav;
+          float dt2 = max(0.0, age - tb), vyB = (grav * tb - v0.y) * 0.32;
+          p = vec3(${i.boom}.x, 0.02, ${i.boom}.z) + vec3(v0.x, 0.0, v0.z) * (tb + dt2 * 0.55) + vec3(0.0, max(0.0, vyB * dt2 - 0.5 * grav * dt2 * dt2), 0.0);
+        }
+        float heat = clamp(1.0 - age / life, 0.0, 1.0), keep = step(age, life);
+        ${g}.center = p;
+        ${g}.scales = vec3((0.011 + 0.013 * r.y) * (0.4 + 0.6 * heat) * keep);
+        ${g}.rgba = vec4(ss_warm(0.2 + 0.8 * heat), keep);
+      } else if (id < 420.0) {
+        // shockwave dust ring across the pad/dunes (or sea spray over the Gulf)
+        float nearGround = inSpace ? 0.0 : 1.0 - smoothstep(0.6, 1.8, ${i.boom}.y);
+        float a = r.z * 6.2832, rad = 0.18 + (1.15 + 1.65 * r.w) * (1.0 - exp(-age * 3.1));
+        float lift = (0.04 + 0.24 * r.y) * (1.0 - exp(-age * 4.0)) + age * 0.09 * r.x;
+        vec3 p = vec3(${i.boom}.x + cos(a) * rad, lift, ${i.boom}.z + sin(a) * rad);
+        float life = 1.0 + 1.25 * r.x, fade = smoothstep(life, life - 0.55, age) * nearGround;
+        bool sea = p.z > ss_shore(p.x);
+        vec3 col = sea ? ss_ocean(0.74 + 0.26 * r.y) : mix(ss_conc(0.48 + 0.42 * r.y), ss_warm(0.55), exp(-age * 2.4) * (1.0 - 0.55 * r.w));
+        col = mix(col, SS_BG, smoothstep(${i.fog}.x, ${i.fog}.y, length(p - ${i.cam})) * 0.85);
+        float keep = step(0.05, fade);
+        ${g}.center = p;
+        ${g}.scales = vec3((0.024 + 0.048 * r.y) * fade * keep);
+        ${g}.rgba = vec4(col, fade * 0.82 * keep);
+      } else if (id < 945.0) {
+        // lobed fireball that rises off the ground and cools into lit grey steam/smoke
+        float lobe = floor(mod(id, 7.0));
+        vec4 lr = ss_hash41(lobe * 13.0 + 5.0);
+        vec3 ldir = normalize(vec3(lr.x - 0.5, 0.15 + 0.75 * lr.y, lr.z - 0.5));
+        vec3 jdir = normalize(vec3(r.x - 0.5, r.y - 0.35, r.z - 0.5) + 1e-3);
+        vec3 dir = normalize(ldir * 0.62 + jdir * 0.65);
+        float shell = pow(r.w, 0.55), expand = 1.0 - exp(-age * 4.2);
+        float reach = (0.14 + (0.68 + 0.42 * lr.w) * shell) * expand;
+        float rise = inSpace ? 0.0 : age * (0.52 + 0.38 * lr.y + 0.22 * r.y) + age * age * 0.1;
+        vec3 base = ${i.boom} + vec3(0.0, inSpace ? 0.0 : max(0.0, 0.18 - ${i.boom}.y), 0.0);
+        vec3 p = base + dir * reach + vec3(sin(age * 1.4 + lobe) * 0.06 * age, rise, cos(age * 1.2 + lobe) * 0.06 * age);
+        if (!inSpace) p.y = max(p.y, 0.05 + 0.25 * min(age, 1.5));
+        float temp = clamp(1.18 - age * 0.92 - shell * 0.52 + 0.16 * lr.x, 0.0, 1.0);
+        float keyL = clamp(dot(dir, SS_KEY) * 0.5 + 0.5, 0.0, 1.0);
+        vec3 smoke = mix(ss_conc(0.44 + 0.48 * keyL), ss_warm(0.42), exp(-age * 1.6) * (1.0 - shell * 0.5) * 0.55);
+        vec3 col = mix(smoke, ss_warm(0.12 + 0.88 * temp), smoothstep(0.0, 0.28, temp));
+        col = mix(col, SS_BG, smoothstep(${i.fog}.x, ${i.fog}.y, length(p - ${i.cam})) * 0.8);
+        float life = (inSpace ? 1.1 : 1.35) + (inSpace ? 0.9 : 1.85) * fract(r.z * 2.3 + r.x);
+        float fade = smoothstep(life, life - 0.65, age), fireA = smoothstep(0.05, 0.25, temp);
+        float keep = step(0.03, fade);
+        ${g}.center = p;
+        ${g}.scales = vec3((0.028 + 0.052 * r.x) * (0.55 + 0.55 * expand) * fade * keep);
+        ${g}.rgba = vec4(col, mix(0.68 * fade, 1.0, fireA * fade) * keep);
+      } else {
+        // thin wisps curling up from the scorched wreck after the blast clears
+        bool wet = ${i.boom}.z > ss_shore(${i.boom}.x);
+        float on = (!inSpace && !wet && age > 0.6 && age < 14.0) ? smoothstep(14.0, 9.0, age) * smoothstep(0.6, 1.4, age) : 0.0;
+        float c = fract(age * (0.28 + 0.14 * r.x) + r.y), a = r.z * 6.2832;
+        float rad = (0.12 + 0.65 * r.w) * (0.4 + 0.6 * c);
+        vec3 p = vec3(${i.boom}.x + cos(a) * rad + c * 0.22, 0.08 + c * (1.1 + 0.7 * r.x), ${i.boom}.z + sin(a) * rad);
+        vec3 col = mix(ss_conc(0.52 + 0.36 * (1.0 - c)), ss_warm(0.45), exp(-age * 0.9) * (1.0 - c) * 0.6);
+        col = mix(col, SS_BG, smoothstep(${i.fog}.x, ${i.fog}.y, length(p - ${i.cam})) * 0.85);
+        float w = sin(c * 3.1416) * on;
+        ${g}.center = p;
+        ${g}.scales = vec3((0.016 + 0.028 * c) * w);
+        ${g}.rgba = vec4(col, 0.55 * w);
+      }
+    }
   }`);
 
 // Clouds: each puff carries its shade in red; the theme picks the colours.
@@ -310,11 +418,17 @@ const cloudFx = () =>
     ${g}.rgba = vec4(col, 1.0);
   }`);
 
-// Halos fade with the engine (the plume glow) or pulse gently (lamps).
+// Halos fade and shift with the engine plume, or pulse gently (lamps).
 const haloFx = (engine) =>
   fx((i, g) => engine
-    ? `{ ${g}.rgba.a *= step(0.02, ${i.fx}.y) * (0.85 + 0.15 * sin(${i.t} * 29.0 + float(${g}.index))); ${g}.scales *= 0.6 + 0.4 * ${i.fx}.y; }`
-    : `{ ${g}.rgba.a *= 0.9 + 0.1 * sin(${i.t} * 2.0 + float(${g}.index)); }`);
+    ? `{
+        float thr = ${i.fx}.y, d = 0.16 + 0.24 * thr, a = ${i.plm}.x + ${i.plm}.y * d * 0.5;
+        ${g}.center = vec3(0.0, -d * cos(a), d * sin(a));
+        ${g}.rgba.a *= step(0.02, thr) * (0.55 + 0.45 * thr) * (0.85 + 0.15 * sin(${i.t} * 29.0 + float(${g}.index)));
+        ${g}.scales *= 0.45 + 0.65 * thr + 0.2 * max(${i.plm}.z, 0.0);
+      }`
+    : `{ ${g}.rgba.a *= 0.9 + 0.1 * sin(${i.t} * 2.0 + float(${g}.index)); }`,
+    engine ? { plm: ["vec4", uPlume] } : {});
 
 // The target beam: rings that drift upwards so the column reads as a marker.
 const beamFx = () =>
@@ -364,23 +478,56 @@ const atmoFx = () =>
     float a = 0.34 * smoothstep(0.6, 0.97, rim) * (0.3 + 0.7 * day);
     ${g}.rgba = vec4(mix(${vec3s(ATMO_GLOW[0])}, ${vec3s(ATMO_GLOW[2])}, day * rim), a);
   }`);
-// Super Heavy's plume: 33 engines in three rings, merging into one column
+// Super Heavy's plume: 33 engines in three rings (inner 13 gimballing), scaling
+// with thrust and curving with the booster's turns and slipstream.
 const boosterPlumeFx = () =>
   fx((i, g) => `{
     float id = float(${g}.index), thr = ${i.ex}.w, t = ${i.t};
-    vec4 r = ss_hash41(id + 31.0);
-    float k = mod(id, 33.0), rr, a;
-    if (k < 3.0) { rr = 0.03; a = k * 2.094; } else if (k < 13.0) { rr = 0.085; a = (k - 3.0) * 0.628 + 0.3; } else { rr = 0.145; a = (k - 13.0) * 0.314 + 0.1; }
-    float c = fract(t * 2.3 * (0.8 + 0.4 * r.x) + r.y);
-    float len = 1.6 * thr * (0.86 + 0.14 * sin(t * 33.0 + r.z * 6.0));
-    float b = r.z * 6.2832, spread = (0.01 + c * 0.13) * sqrt(r.w);
-    vec3 p = vec3(cos(a) * rr * (1.0 - 0.5 * c), 0.0, sin(a) * rr * (1.0 - 0.5 * c)) + vec3(cos(b) * spread, -0.01 - c * len, sin(b) * spread);
-    ${g}.center = p;
-    ${g}.scales = vec3(0.013 + 0.04 * c);
-    float keep = step(c, 1.0 - 0.5 * r.x) * step(0.02, thr);
-    ${g}.rgba = vec4(ss_warm(1.0 - c * 1.05 + 0.1 * sin(c * 30.0)), keep);
-    if (keep < 0.5) ${g}.scales = vec3(0.0);
-  }`);
+    float gimbal = ${i.plm}.x, bend = ${i.plm}.y, surge = ${i.plm}.z, vac = ${i.plm}.w;
+    float jp = ${i.jet}.x;
+    if (thr < 0.015) { ${g}.scales = vec3(0.0); ${g}.rgba = vec4(0.0); }
+    else {
+      vec4 r = ss_hash41(id + 31.0);
+      float kId = mod(id, 33.0), rr, a;
+      if (kId < 3.0) { rr = 0.03; a = kId * 2.094; } else if (kId < 13.0) { rr = 0.085; a = (kId - 3.0) * 0.628 + 0.3; } else { rr = 0.145; a = (kId - 13.0) * 0.314 + 0.1; }
+      float p01 = clamp((thr - 0.35) / 0.65, 0.0, 1.0);
+      float spool = clamp(thr / 0.4, 0.0, 1.0);
+      bool spark = id >= 1240.0;
+      float c = fract(jp * (spark ? 1.25 : 0.76 + 0.34 * r.x) + r.y);
+
+      float flick = 1.0 + (0.15 - 0.06 * p01) * sin(t * 35.0 + r.z * 6.28);
+      float len = (0.40 + 1.48 * pow(thr, 1.2) + 0.36 * vac * thr + 0.25 * max(surge, 0.0)) * flick * (spark ? 1.22 : 1.0);
+      float shock = sin(c * (3.5 + 3.5 * p01) * 6.2832 - 0.5) * (1.0 - c) * (0.3 + 0.7 * p01) * (1.0 - 0.8 * vac) * spool;
+
+      float b = r.z * 6.2832;
+      float spread = mix(0.008 + 0.055 * c, 0.012 + (0.13 + 0.16 * vac + 0.04 * max(surge, 0.0)) * pow(c, 0.82), p01)
+                   * (0.45 + 0.55 * spool) * (1.0 - 0.16 * shock) * (spark ? 0.5 + 0.8 * r.w : sqrt(r.w));
+      float s = c * len;
+      float a0 = kId < 13.0 ? gimbal : gimbal * 0.25;
+      float kb = bend * (spark ? 1.15 : 0.72 + 0.48 * r.w) * 0.78;
+      float a1 = a0 + kb * s;
+      float dy = abs(kb) < 1e-3 ? -s * cos(a0) : -(sin(a1) - sin(a0)) / kb;
+      float dz = abs(kb) < 1e-3 ? s * sin(a0) + 0.5 * kb * s * s : -(cos(a1) - cos(a0)) / kb;
+      vec3 N = vec3(0.0, sin(a1), cos(a1));
+      float whip = (0.008 + 0.03 * c * c) * (0.45 + 0.85 * abs(bend)) * sin(jp * 3.2 - c * 9.5 + r.z * 6.28);
+      float neck = 1.0 - (0.35 + 0.25 * p01) * c;
+      vec3 p = vec3(cos(a) * rr * neck + cos(b) * spread, -0.008 + dy, sin(a) * rr * neck + dz) + N * (sin(b) * spread + whip);
+
+      float core = 1.0 - sqrt(r.w) * (0.5 + 0.5 * rr / 0.145);
+      float maxC = spark ? 0.55 + 0.45 * p01 : 1.0 - (0.52 - 0.15 * p01) * r.x;
+      float keep = step(c, maxC) * step(0.015, thr);
+      float heat = (0.52 + 0.54 * pow(thr, 0.85) + 0.18 * max(surge, 0.0)) * (1.0 - c * (1.12 - 0.24 * p01))
+                 + 0.2 * core * (1.0 - c * 0.6) + 0.16 * shock;
+      vec3 col = ss_warm(clamp(heat, 0.0, 1.0));
+      col = mix(col, ss_plasma(0.62 + 0.35 * core), p01 * (1.0 - core) * smoothstep(0.38, 0.04, c) * (1.0 - 0.5 * vac) * 0.36);
+
+      float taper = smoothstep(maxC + 0.08, maxC * 0.45, c);
+      float sc = spark ? 0.009 + 0.01 * r.x : (0.011 + (0.022 + 0.024 * p01 + 0.018 * vac) * c) * (0.55 + 0.45 * spool) * (0.65 + 0.35 * taper);
+      ${g}.center = p;
+      ${g}.scales = vec3(sc * keep);
+      ${g}.rgba = vec4(col, keep);
+    }
+  }`, { plm: ["vec4", uPlume], jet: ["vec2", uJet] });
 
 // A facility breaking where the ship hit it. Every surfel knows the member
 // (column section, brace, slab) it belongs to, and each member has one rigid
@@ -401,9 +548,10 @@ function makeShatter(def) {
   const mod = fx((i, g) => `{
     if (${i.sOn} >= 0.0) {
       ivec2 s = ivec2(int(${g}.index) % ${MEMBER_W}, int(${g}.index) / ${MEMBER_W});
-      vec4 a = texelFetch(${i.sS}, s, 0), q = texelFetch(${i.sM}, ivec2(1, int(a.x)), 0);
-      ${g}.center = texelFetch(${i.sM}, ivec2(0, int(a.x)), 0).xyz + quatVec(q, ${g}.center - a.yzw);
+      vec4 a = texelFetch(${i.sS}, s, 0), m0 = texelFetch(${i.sM}, ivec2(0, int(a.x)), 0), q = texelFetch(${i.sM}, ivec2(1, int(a.x)), 0);
+      ${g}.center = m0.xyz + quatVec(q, ${g}.center - a.yzw);
       ${g}.quaternion = quatQuat(q, ${g}.quaternion);
+      ${g}.rgba.g = max(0.05, ${g}.rgba.g - m0.w * 0.24);
     }
   }`, { sOn: ["float", on], sS: ["sampler2D", dyno.dynoSampler2D(perSplat)], sM: ["sampler2D", dyno.dynoSampler2D(members)] });
   return { mod, on, perSplat, members, data: members.image.data, def };
@@ -411,7 +559,7 @@ function makeShatter(def) {
 // back to how it was built: every member where it started
 function resetShatter(sh) {
   sh.on.value = -1;
-  sh.def.members.forEach((m, k) => { sh.data.set([m.c[0], m.c[1], m.c[2], 1, 0, 0, 0, 1], k * 8); });
+  sh.def.members.forEach((m, k) => { sh.data.set([m.c[0], m.c[1], m.c[2], 0, 0, 0, 0, 1], k * 8); });
   sh.members.needsUpdate = true;
 }
 
@@ -465,6 +613,7 @@ const beams = {};
 let skyGroup, nightSky, daySky, siteGroup, spaceGroup;
 const shatters = {};
 let total = 0;
+const partMeshes = {};
 function addPart(def, parentObj) {
   const group = new THREE.Group();
   group.position.fromArray(def.pos);
@@ -472,6 +621,7 @@ function addPart(def, parentObj) {
   groups[def.name] = group;
   partDefs[def.name] = def;
   const mesh = surfelMesh(def);
+  partMeshes[def.name] = mesh;
   group.add(mesh);
   meshes.push(mesh);
   total += def.count;
@@ -491,11 +641,12 @@ function build() {
   groups.booster.add(bplume);
   meshes.push(bplume);
   for (const d of buildSite()) addPart(d, scene);
-  // every facility can break where the ship hits it
-  for (const name of ["tower", "armL", "armR", "bay", "padA", "padB"]) {
-    const sh = makeShatter(partDefs[name]);
-    groups[name].children[0].objectModifier = sh.mod;
-    groups[name].children[0].updateGenerator();
+  // Starship, Super Heavy and every facility can break into their members on a crash
+  for (const name of ["ship", "fwdL", "fwdR", "aftL", "aftR", "legs", "booster", "tower", "armL", "armR", "bay", "padA", "padB"]) {
+    const sh = makeShatter(partDefs[name]), mesh = partMeshes[name];
+    mesh.objectModifier = sh.mod;
+    mesh.frustumCulled = false;
+    mesh.updateGenerator();
     shatters[name] = { ...sh, group: groups[name] };
     resetShatter(shatters[name]);
   }
@@ -506,14 +657,14 @@ function build() {
   total += ground.count;
 
   const ship = groups.ship;
-  const plume = pointMesh(660, () => ({ p: [0, 0, 0], s: 0.02 }), plumeFx());
+  const plume = pointMesh(900, () => ({ p: [0, 0, 0], s: 0.02 }), plumeFx());
   const plasma = pointMesh(700, () => ({ p: [0, 0, 0], s: 0.02 }), plasmaFx());
   const glowList = [];
   halo(glowList, [0, -0.3, 0], 0.2, NIGHT_RAMPS.warm[2]);
   const engGlow = pointMesh(glowList.length, (k) => glowList[k], haloFx(true));
   ship.add(plume, plasma, engGlow);
   const steam = pointMesh(900, () => ({ p: [0, 0, 0], s: 0.05 }), steamFx());
-  const boom = pointMesh(900, () => ({ p: [0, 0, 0], s: 0.05 }), boomFx());
+  const boom = pointMesh(1000, () => ({ p: [0, 0, 0], s: 0.05 }), boomFx());
   scene.add(steam, boom);
 
   // lamp halos
@@ -635,6 +786,46 @@ window.addEventListener("resize", resize);
 // ---------------------------------------------------------------- pose helpers
 const qPitch = new THREE.Quaternion(), qRoll = new THREE.Quaternion(), X = new THREE.Vector3(1, 0, 0), ZA = new THREE.Vector3(0, 0, 1);
 const offs = new THREE.Vector3(), tmpV = new THREE.Vector3(), engLocal = new THREE.Vector3(0, -0.28, 0);
+
+// Plume dynamics: smooths TVC nozzle gimbal, rotational/slipstream trail, and
+// ignition surge so the flame bends with turns and breathes with throttle.
+const plumeState = { phase: 0, gimbal: 0, bend: 0, bendX: 0, surge: 0, prevThr: 0, prevPitch: null, prevRoll: 0, prevW: 0 };
+const wrapDeg = (d) => ((((d + 180) % 360) + 360) % 360) - 180;
+function resetPlume() {
+  plumeState.gimbal = plumeState.bend = plumeState.bendX = plumeState.surge = plumeState.prevThr = plumeState.prevW = 0;
+  plumeState.prevPitch = null;
+  uPlume.value.set(0, 0, 0, 0);
+}
+function stepPlume(dt, thr, pitchDeg, wDeg, vyU, vzU, rho = 1, vac = 0, rollW = 0) {
+  if (dt <= 0) return;
+  const ps = plumeState;
+  ps.phase = (ps.phase + dt * (1.7 + 2.4 * thr)) % 1000;
+  if (ps.prevPitch === null) { ps.prevPitch = pitchDeg; ps.prevW = wDeg; ps.prevThr = thr; }
+  if (thr > 0.05 && ps.prevThr <= 0.02) ps.surge = Math.max(ps.surge, 0.85);
+  const dThr = (thr - ps.prevThr) / Math.max(dt, 1e-3);
+  ps.surge = Math.max(-0.25, Math.min(1.0, ps.surge * Math.exp(-dt * 5.5) + Math.max(-0.25, Math.min(0.45, dThr * 0.28)) * Math.min(1, dt * 10)));
+  ps.prevThr = thr;
+
+  const dw = Math.max(-300, Math.min(300, (wDeg - ps.prevW) / Math.max(dt, 1e-3)));
+  ps.prevW = wDeg;
+  ps.prevPitch = pitchDeg;
+  const gimbalWant = thr > 0.01 ? Math.max(-0.24, Math.min(0.24, (dw / 240) * 0.16 + (wDeg / 50) * 0.10)) : 0;
+  ps.gimbal += (gimbalWant - ps.gimbal) * (1 - Math.exp(-dt * 22));
+
+  const pr = pitchDeg * (Math.PI / 180), wRad = wDeg * (Math.PI / 180);
+  const vCross = vyU * Math.sin(pr) - vzU * Math.cos(pr);
+  const soft = 1.35 - 0.5 * thr;
+  const bendWant = thr > 0.01
+    ? Math.max(-1.35, Math.min(1.35, wRad * 0.95 * soft + Math.max(-0.85, Math.min(0.85, vCross * 0.52)) * rho * soft - Math.sin(pr) * 0.28 * rho * (1.25 - 0.55 * thr)))
+    : 0;
+  ps.bend += (bendWant - ps.bend) * (1 - Math.exp(-dt * 6.5));
+  const bxWant = thr > 0.01 ? Math.max(-0.35, Math.min(0.35, -rollW * (Math.PI / 180) * 0.5)) : 0;
+  ps.bendX += (bxWant - ps.bendX) * (1 - Math.exp(-dt * 6.5));
+
+  uPlume.value.set(ps.gimbal, ps.bend, ps.surge, vac);
+  uJet.value.set(ps.phase, ps.bendX);
+  engLocal.set(0, -0.28, Math.sin(ps.gimbal + ps.bend * 0.15) * 0.28);
+}
 // place the ship from its centre of mass (scene units) and attitude (degrees)
 function poseShip(comY, comZ, pitch, roll = 0) {
   const root = groups.root;
@@ -690,10 +881,33 @@ function attractCamera(t, com) {
 // the landing.
 const CAM_DIR = new THREE.Vector3(0.94, 0.13, 0.34).normalize();
 const ZOOMS = [1, 1.55, 0.72], ZOOM_NAMES = ["FOLLOW", "WIDE", "CLOSE"];
-const cam = { focus: new THREE.Vector3(), dist: 8, zoom: 0, snap: true, shake: 0 };
+// W S swing the camera up over the ship or down beneath it, A D swing it round
+// to either side, always looking at the same point, so the ship stays in frame:
+// cam.pan is the extra elevation and cam.yaw the swing, in radians. The swing
+// stops at 70°, short of looking along the flight plane, so steering still
+// turns the ship the way it looks on screen.
+const PAN_MAX = 0.95, PAN_RATE = 0.9, YAW_MAX = 1.22, YAW_RATE = 1.1;
+const cam = { focus: new THREE.Vector3(), dist: 8, zoom: 0, pan: 0, yaw: 0, snap: true, shake: 0 };
 const want = new THREE.Vector3(), lead = new THREE.Vector3(), toT = new THREE.Vector3(), tgt = new THREE.Vector3();
+function stepPan(dt) {
+  const dir = (keys.panUp ? 1 : 0) - (keys.panDown ? 1 : 0);
+  if (dir) cam.pan = Math.max(-PAN_MAX, Math.min(PAN_MAX, cam.pan + dir * PAN_RATE * dt));
+  const side = (keys.panRight ? 1 : 0) - (keys.panLeft ? 1 : 0);
+  if (side) cam.yaw = Math.max(-YAW_MAX, Math.min(YAW_MAX, cam.yaw + side * YAW_RATE * dt));
+}
+const camDir = new THREE.Vector3(), panAxis = new THREE.Vector3(), WORLD_UP = new THREE.Vector3(0, 1, 0);
+// the view direction swung round `up` by the yaw, then tilted by the pan
+// angle about the horizontal axis across it (horizontal relative to `up`)
+function panDir(base, up) {
+  camDir.copy(base);
+  if (cam.yaw) camDir.applyAxisAngle(up, cam.yaw);
+  if (cam.pan) camDir.applyAxisAngle(panAxis.crossVectors(camDir, up).normalize(), cam.pan);
+  return camDir;
+}
 function gameCamera(g, dt, shipC) {
-  const vz = g.vz / U, vy = g.vy / U, speed = Math.hypot(vz, vy);
+  stepPan(dt);
+  const live = g.status === "flying" ? 1 : 0;
+  const vz = (g.vz / U) * live, vy = (g.vy / U) * live, speed = Math.hypot(vz, vy);
   tgt.set(0, g.mission.target.y / U, g.mission.target.z / U);
   toT.subVectors(tgt, shipC);
   const dT = toT.length();
@@ -706,16 +920,17 @@ function gameCamera(g, dt, shipC) {
   const dzT = toT.z;
   want.z += Math.sign(dzT) * Math.min(2.0, Math.abs(dzT) * 0.2) * narrow;
   if (dT < 7) want.lerp(tmpV.copy(shipC).add(tgt).multiplyScalar(0.5), 0.4 * (1 - dT / 7));
-  want.y += 0.35; // look a little above the ship: it sits just below centre, clear of the HUD
-  want.y = Math.max(want.y, 1.0);
+  // the lead and the lean only make sense seen side on: swung round, look at the ship
+  if (cam.yaw) want.lerp(shipC, Math.abs(Math.sin(cam.yaw)));
   let dist = 6.2 + Math.min(speed, 4) * 0.7 + Math.min(dT, 10) * 0.16;
   if (g.status === "flying" && !g.lit && g.mission.id === "descent") dist += 1.2; // the glide: more sky
   dist *= ZOOMS[cam.zoom] * portraitFit(camera.aspect);
+  want.y = Math.max(0.15, Math.max(want.y + 0.35, 1.0));
   if (cam.snap) { cam.focus.copy(want); cam.dist = dist; cam.snap = false; }
   cam.focus.lerp(want, 1 - Math.exp(-dt * 4.5));
   cam.dist += (dist - cam.dist) * (1 - Math.exp(-dt * 1.6));
-  camera.position.copy(cam.focus).addScaledVector(CAM_DIR, cam.dist);
-  camera.position.y = Math.max(camera.position.y, 0.35);
+  camera.position.copy(cam.focus).addScaledVector(panDir(CAM_DIR, WORLD_UP), cam.dist);
+  camera.position.y = Math.max(camera.position.y, 0.25);
   if (cam.shake > 0) {
     camera.position.x += (Math.random() - 0.5) * cam.shake;
     camera.position.y += (Math.random() - 0.5) * cam.shake;
@@ -729,7 +944,7 @@ function gameCamera(g, dt, shipC) {
 // Input: one button for the engines (space, the right mouse button or the
 // on-screen THRUST button), a slide stick (or ← →, A D) to steer, and F
 // (or the on-screen ⏩) to speed up time.
-const keys = { burn: false, left: false, right: false, warp: false, steer: 0 };
+const keys = { burn: false, left: false, right: false, warp: false, panUp: false, panDown: false, panLeft: false, panRight: false, steer: 0 };
 // every press of the thrust button burns for at least this long, so a tap
 // quicker than a frame (the fine control, with a single button) still registers
 const BURN_PULSE = 0.06;
@@ -769,9 +984,9 @@ function startGame(missionId, diffId) {
   caughtAt = -1;
   endTimer = 0;
   cam.snap = true;
+  cam.pan = cam.yaw = 0;
   cam.shake = 0;
   groups.root.visible = true;
-  wreck = null;
   groups.legs.visible = missionId === "hop";
   groups.booster.visible = missionId === "orbit";
   beams.descent.visible = missionId === "descent";
@@ -786,7 +1001,7 @@ function startGame(missionId, diffId) {
   ui.toast({ descent: "ENTRY INTERFACE", hop: "PAD A · READY", orbit: "STARBASE · GO FOR LAUNCH" }[missionId]);
 }
 function togglePause() { paused = !paused; stickEnd(); touch?.setPaused(paused); }
-function cycleCamera() { cam.zoom = (cam.zoom + 1) % ZOOMS.length; cam.snap = view === "space"; ui.toast(`CAMERA · ${(view === "space" ? SPACE_ZOOM_NAMES : ZOOM_NAMES)[cam.zoom]}`); }
+function cycleCamera() { cam.zoom = (cam.zoom + 1) % ZOOMS.length; cam.pan = cam.yaw = 0; cam.snap = view === "space"; ui.toast(`CAMERA · ${(view === "space" ? SPACE_ZOOM_NAMES : ZOOM_NAMES)[cam.zoom]}`); }
 function toMenu() {
   setMode("menu");
   stickEnd();
@@ -800,7 +1015,6 @@ function toMenu() {
   uEx.value.w = 0;
   attractT = 0;
   groups.root.visible = true;
-  wreck = null;
   groups.legs.visible = false;
   beams.descent.visible = beams.hop.visible = false;
   uAux.value.z = -1;
@@ -820,10 +1034,14 @@ window.addEventListener("keydown", (e) => {
   }
   if (k === "t") return toggleTheme();
   if (mode === "menu") return ui.menuKey(k === "enter" ? "Enter" : k);
+  if (k === "w") { keys.panUp = true; return; }
+  if (k === "s") { keys.panDown = true; return; }
+  if (k === "a") { keys.panLeft = true; return; }
+  if (k === "d") { keys.panRight = true; return; }
   if (mode === "play") {
-    if (k === "ArrowLeft" || k === "a") keys.left = true;
-    else if (k === "ArrowRight" || k === "d") keys.right = true;
-    else if (k === " " || k === "ArrowUp") burnDown();
+    if (k === "ArrowLeft") keys.left = true;
+    else if (k === "ArrowRight") keys.right = true;
+    else if (k === " ") burnDown();
     else if (k === "f") keys.warp = true;
     else if (k === "p") togglePause();
     else if (k === "c") cycleCamera();
@@ -837,12 +1055,16 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("keyup", (e) => {
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  if (k === "ArrowLeft" || k === "a") keys.left = false;
-  if (k === "ArrowRight" || k === "d") keys.right = false;
-  if (k === " " || k === "ArrowUp") keys.burn = false;
+  if (k === "ArrowLeft") keys.left = false;
+  if (k === "ArrowRight") keys.right = false;
+  if (k === "w") keys.panUp = false;
+  if (k === "s") keys.panDown = false;
+  if (k === "a") keys.panLeft = false;
+  if (k === "d") keys.panRight = false;
+  if (k === " ") keys.burn = false;
   if (k === "f") keys.warp = false;
 });
-window.addEventListener("blur", () => { stickEnd(); keys.burn = keys.left = keys.right = keys.warp = false; });
+window.addEventListener("blur", () => { stickEnd(); keys.burn = keys.left = keys.right = keys.warp = keys.panUp = keys.panDown = keys.panLeft = keys.panRight = false; });
 
 // The slide stick: press anywhere on the play field and a small stick appears
 // there. Slide right and the nose turns right, further for more; let go and it
@@ -945,67 +1167,97 @@ const SHATTER = {
   padA: { parts: ["padA"], blast: 0.7, speed: 0.5, axis: [0, PAD_A], hinge: 0 },
   padB: { parts: ["padB"], blast: 0.7, speed: 0.5, axis: [0, PAD_B], hinge: 0 },
 };
-let debris = null, armFreeze = false;
-const qG = new THREE.Quaternion(), qW = new THREE.Quaternion(), pW = new THREE.Vector3();
+const debris = [];
+let armFreeze = false, shipFreeze = false;
+const qG = new THREE.Quaternion(), qGI = new THREE.Quaternion(), qW = new THREE.Quaternion(), pW = new THREE.Vector3(), pBase = new THREE.Vector3(), pNose = new THREE.Vector3();
+const wreckFloor = (x, z) => (Math.hypot(x, z - PAD_A) < PAD_R || Math.hypot(x, z - PAD_B) < PAD_R ? PAD_TOP : duneHeight(x, z));
+const wreckWater = (x, z) => z > shoreAt(x);
+
+function collectWorldMembers(names, rideFn = null) {
+  const parts = [], members = [];
+  for (const name of names) {
+    const sh = shatters[name], world = sh.group.matrixWorld;
+    parts.push({ sh, local: new THREE.Matrix4().copy(world).invert(), count: sh.def.members.length, base: members.length });
+    for (const m of sh.def.members) members.push({ c: pW.fromArray(m.c).applyMatrix4(world).toArray(), pts: m.pts.map((p) => pW.fromArray(p).applyMatrix4(world).toArray()), ride: rideFn ? rideFn(name) : false });
+  }
+  return { parts, members };
+}
+
 // the ship hit a facility at P (world) with velocity shipV (scene units/s)
 function shatterFacility(hit, P, shipZ, shipV) {
   const def = SHATTER[hit];
   if (!def) return;
   scene.updateMatrixWorld(true);
-  // the members of every mesh that breaks, in world space
-  const parts = [], members = [];
   const ride = hit === "tower" && P.y < ARM_Y; // the chopsticks ride down with the tower
   if (def.parts.some((n) => n.startsWith("arm"))) armFreeze = true; // and stay where they broke
-  for (const name of def.parts) {
-    const sh = shatters[name], world = sh.group.matrixWorld;
-    parts.push({ sh, local: new THREE.Matrix4().copy(world).invert(), count: sh.def.members.length, base: members.length });
-    for (const m of sh.def.members) members.push({ c: pW.fromArray(m.c).applyMatrix4(world).toArray(), pts: m.pts.map((p) => pW.fromArray(p).applyMatrix4(world).toArray()), ride: ride && name.startsWith("arm") });
-  }
-  debris = { sim: newShatter(members, { p: P.toArray(), v: shipV, blast: def.blast, speed: def.speed, topple: def.topple || 0, axis: def.axis, hinge: def.hinge, shock: def.shock, dir: shipZ > def.axis[1] ? -1 : 1 }), parts };
+  const { parts, members } = collectWorldMembers(def.parts, (name) => ride && name.startsWith("arm"));
+  const d = { sim: newShatter(members, { p: P.toArray(), v: shipV, blast: def.blast, speed: def.speed, topple: def.topple || 0, axis: def.axis, hinge: def.hinge, shock: def.shock, dir: shipZ > def.axis[1] ? -1 : 1 }), parts };
+  debris.push(d);
   for (const { sh } of parts) sh.on.value = 1;
-  uploadDebris();
+  uploadDebris(d);
 }
+
+// Starship or Super Heavy breaking apart into hull panels, flaps and Raptor bells
+function shatterVehicle(P, shipV, inSpace = false) {
+  scene.updateMatrixWorld(true);
+  const boosterOnly = !groups.root.visible && groups.booster.visible;
+  const names = boosterOnly ? ["booster"] : ["ship", "fwdL", "fwdR", "aftL", "aftR", ...(groups.legs.visible ? ["legs"] : []), ...(groups.booster.visible ? ["booster"] : [])];
+  const baseObj = boosterOnly || groups.booster.visible ? groups.booster : groups.ship;
+  const noseObj = boosterOnly ? groups.booster : groups.ship;
+  baseObj.localToWorld(pBase.set(0, 0, 0));
+  noseObj.localToWorld(pNose.set(0, boosterOnly ? BOOSTER_H : 1.93, 0));
+  const { parts, members } = collectWorldMembers(names);
+  const seed = Math.max(1, Math.round(Math.abs(P.z * 97 + P.y * 53 + shipV[1] * 31 + shipV[2] * 17)) | 0);
+  const d = { sim: newShipWreck(members, { p: P.toArray(), v: shipV, base: pBase.toArray(), nose: pNose.toArray(), space: inSpace, floor: wreckFloor, water: wreckWater, seed }), parts };
+  shipFreeze = true;
+  debris.push(d);
+  for (const { sh } of parts) sh.on.value = 1;
+  uploadDebris(d);
+}
+
 // the members' transforms, back into each mesh's own space and up to the GPU
-function uploadDebris() {
-  const x = shatterTransforms(debris.sim);
-  for (const { sh, local, count, base } of debris.parts) {
+function uploadDebris(d) {
+  const x = shatterTransforms(d.sim), scorch = d.sim.scorch;
+  for (const { sh, local, count, base } of d.parts) {
     qG.setFromRotationMatrix(local);
+    qGI.copy(qG).invert();
     for (let m = 0; m < count; m++) {
-      const o = (base + m) * 7, e = m * 8;
+      const gm = base + m, o = gm * 7, e = m * 8;
       pW.set(x[o], x[o + 1], x[o + 2]).applyMatrix4(local);
-      qW.set(x[o + 3], x[o + 4], x[o + 5], x[o + 6]).premultiply(qG);
-      sh.data.set([pW.x, pW.y, pW.z, 1, qW.x, qW.y, qW.z, qW.w], e);
+      qW.set(x[o + 3], x[o + 4], x[o + 5], x[o + 6]).premultiply(qG).multiply(qGI);
+      sh.data.set([pW.x, pW.y, pW.z, scorch[gm], qW.x, qW.y, qW.z, qW.w], e);
     }
     sh.members.needsUpdate = true;
   }
 }
 function updateShatter(dt) {
-  if (!debris || !debris.sim.active) return;
-  stepShatter(debris.sim, dt);
-  uploadDebris();
+  for (const d of debris) {
+    if (!d.sim.active) continue;
+    stepShatter(d.sim, dt);
+    uploadDebris(d);
+  }
 }
 function resetFacilities() {
-  debris = null;
+  debris.length = 0;
   armFreeze = false;
+  shipFreeze = false;
+  resetPlume();
   for (const sh of Object.values(shatters)) resetShatter(sh);
 }
-// What has just blown up. It is moved out of sight, not hidden: hiding it changes
-// the list of splats, and Spark then holds the last picture until it has sorted
-// them all again, a freeze right as the explosion starts.
-let wreck = null;
-// the debris code runs slowly the first time, so run it once while loading
+// the debris code runs slowly the first time, so run both paths once while loading
 function warmUpShatter() {
-  const members = shatters.tower.def.members;
-  const sim = newShatter(members, { p: [0, 1.5, 0.4], v: [0, 0, 0], blast: 1.3, speed: 1, topple: 0.55, axis: [0, 0], hinge: 0.2, dir: -1 });
-  for (let k = 0; k < 150; k++) stepShatter(sim, 1 / 60);
-  shatterTransforms(sim);
+  const sim1 = newShatter(shatters.tower.def.members, { p: [0, 1.5, 0.4], v: [0, 0, 0], blast: 1.3, speed: 1, topple: 0.55, axis: [0, 0], hinge: 0.2, dir: -1 });
+  const sim2 = newShipWreck(shatters.ship.def.members, { p: [0, 0.1, 0], v: [0, -1, 0], base: [0, 0.1, 0], nose: [0, 2.0, 0], floor: wreckFloor, water: wreckWater });
+  for (let k = 0; k < 90; k++) { stepShatter(sim1, 1 / 60); stepShatter(sim2, 1 / 60); }
+  shatterTransforms(sim1);
+  shatterTransforms(sim2);
 }
-// a crash: fireball at the impact, the ship gone, the facility (if any) breaks
-function crashFx(P, hit, shipZ, shipV = [0, 0, 0]) {
-  cam.shake = 0.3;
+// a crash: fireball at the impact, the vehicle breaks into a wreck, and any hit facility shatters
+function crashFx(P, hit, shipZ, shipV = [0, 0, 0], inSpace = false) {
+  cam.shake = 0.35;
   uAux.value.z = 0;
   uBoom.value.copy(P);
-  wreck = game?.booster ? groups.booster : groups.root;
+  shatterVehicle(P, shipV, inSpace);
   if (hit) shatterFacility(hit, P, shipZ, shipV);
 }
 
@@ -1060,6 +1312,7 @@ function setView(v) {
   spaceGroup.visible = space;
   if (space) applySpace();
   else { camera.up.set(0, 1, 0); setTheme(themeName); }
+  cam.pan = cam.yaw = 0;
   cam.snap = true;
 }
 function attachBooster() {
@@ -1106,35 +1359,39 @@ function poseOrbitLocal(o, dt, now) {
   setSpaceFade(spaceFadeAt(altOf(o)));
   const lp = orbitLocal(o), az = Math.sin(o.pitch * D2R), ay = Math.cos(o.pitch * D2R);
   const comY = (lp.y + ay * COM_Y * U) / U, comZ = (lp.z + az * COM_Y * U) / U;
-  poseShip(comY, comZ, o.pitch);
-  setFlaps(1.25, 1.25, 1.1, 1.1);
-  setArms(0.85);
   const stack = o.stage === 1;
-  groups.booster.visible = stack;
+  if (!shipFreeze) {
+    poseShip(comY, comZ, o.pitch);
+    setFlaps(1.25, 1.25, 1.1, 1.1);
+    groups.booster.visible = stack;
+  }
+  if (!armFreeze) setArms(0.85);
   scene.updateMatrixWorld(true);
-  const thr = o.lit ? o.thr : 0;
-  (stack ? groups.booster : groups.ship).localToWorld(tmpV.set(0, -0.3, 0));
+  const altKm = Math.max(0, altOf(o)), thr = o.lit ? o.thr : 0, boomAge = uAux.value.z;
+  if (!paused) stepPlume(dt, boomAge >= 0 ? 0 : thr, o.pitch, o.w, o.vv * 40, -o.vu * 40, Math.exp(-altKm / 8), smooth((altKm - 2) / 26));
+  (stack ? groups.booster : groups.ship).localToWorld(tmpV.copy(engLocal));
   const baseU = lp.y / U - (stack ? BOOSTER_H : 0);
   const target = thr * (1 - smooth((baseU - OLM_TOP - 0.1) / 5));
   steam = target > steam ? lerp(steam, target, 1 - Math.exp(-dt * 2.5)) : lerp(steam, target, 1 - Math.exp(-dt * 0.3));
-  const boomAge = uAux.value.z;
-  if (boomAge >= 0) { uEng.value.copy(uBoom.value); uFx.value.set(3.4 * Math.exp(-boomAge * 1.2), 0, steam, 0); uEx.value.w = 0; }
+  if (boomAge >= 0) { uEng.value.copy(uBoom.value); uFx.value.set(3.8 * Math.exp(-boomAge * 1.2) + 0.35 * Math.exp(-boomAge * 0.35), 0, steam, 0); uEx.value.w = 0; }
   else {
+    const surgeL = 1 + 0.3 * Math.max(0, plumeState.surge);
     uEng.value.copy(tmpV);
-    uFx.value.set(thr * (stack ? 3.4 : 2.2) * (0.9 + 0.1 * Math.sin(now * 41)), stack ? 0 : thr, steam, 0);
+    uFx.value.set(Math.pow(thr, 1.15) * (stack ? 3.4 : 2.3) * surgeL * (0.9 + 0.1 * Math.sin(now * 41)), stack ? 0 : thr, steam, 0);
     uEx.value.w = stack ? thr : 0;
   }
   uAux.value.x = 0; uAux.value.y = lp.z / U;
   // camera: side on, framing the whole stack and the tower beside it
+  stepPan(dt);
   const fit = portraitFit(camera.aspect);
-  want.set(0, Math.max(1.6, comY - (stack ? BOOSTER_H * 0.5 : 0) + 0.5), comZ);
   const dist = (11 + Math.min(7, comY * 0.03)) * ZOOMS[cam.zoom] * fit;
+  want.set(0, Math.max(0.2, Math.max(1.6, comY - (stack ? BOOSTER_H * 0.5 : 0) + 0.5)), comZ);
   if (cam.snap) { cam.focus.copy(want); cam.dist = dist; cam.snap = false; }
   cam.focus.lerp(want, 1 - Math.exp(-dt * 5));
   cam.dist += (dist - cam.dist) * (1 - Math.exp(-dt * 2));
   camera.up.set(0, 1, 0);
-  camera.position.copy(cam.focus).addScaledVector(CAM_DIR, cam.dist);
-  camera.position.y = Math.max(camera.position.y, 0.35);
+  camera.position.copy(cam.focus).addScaledVector(panDir(CAM_DIR, WORLD_UP), cam.dist);
+  camera.position.y = Math.max(camera.position.y, 0.25);
   shakeCamera(dt);
   camera.lookAt(cam.focus);
   setFov(34);
@@ -1153,24 +1410,36 @@ function poseOrbitSpace(o, dt, now) {
   spaceLift += (liftWant - spaceLift) * (1 - Math.exp(-dt * 0.6));
   renderPos(o.u, o.v, vP);
   vP.addScaledVector(rr.copy(vP).normalize(), spaceLift);
-  groups.root.position.copy(vP);
-  orientSpace(groups.root, a.nu, a.nv, a.bu, a.bv);
   const reentering = o.deorbited && alt < ATMO + 14;
-  setFlaps(reentering ? 0.25 : 1.25, reentering ? 0.25 : 1.25, reentering ? 0.2 : 1.1, reentering ? 0.2 : 1.1);
-  groups.booster.visible = o.stage === 1 || boosterRun === "flyback";
+  if (!shipFreeze) {
+    groups.root.position.copy(vP);
+    orientSpace(groups.root, a.nu, a.nv, a.bu, a.bv);
+    setFlaps(reentering ? 0.25 : 1.25, reentering ? 0.25 : 1.25, reentering ? 0.2 : 1.1, reentering ? 0.2 : 1.1);
+    groups.booster.visible = o.stage === 1 || boosterRun === "flyback";
+  }
   // the sun: over Starbase by day, behind the planet at night
   const sun = isDay() ? [0.45, 0.75, -0.48] : [0.45, -0.75, 0.48];
   uEx.value.set(...sun, 0);
   scene.updateMatrixWorld(true);
   const thr = o.lit ? o.thr : 0, stack = o.stage === 1, flyback = boosterRun === "flyback";
-  (stack ? groups.booster : groups.ship).localToWorld(tmpV.set(0, -0.3, 0));
   const plasma = reentering ? smooth((speed - 0.2) / 0.9) * smooth((ATMO + 14 - alt) / 18) : 0;
-  const boomAge = uAux.value.z;
+  const boomAge = uAux.value.z, fbThr = flyback ? smooth((flybackT - 3) / 0.6) : 0;
+  if (!paused) {
+    if (flyback) {
+      const bp = o.sep.pitch + (75 - o.sep.pitch) * smooth(flybackT / 3);
+      const bw = plumeState.prevPitch === null ? 0 : wrapDeg(bp - plumeState.prevPitch) / Math.max(dt, 1e-3);
+      stepPlume(dt, boomAge >= 0 ? 0 : fbThr, bp, bw, 0, 0, 0, 1);
+    } else {
+      const ak = Math.max(0, alt);
+      stepPlume(dt, boomAge >= 0 ? 0 : thr, o.pitch, o.w, 0, 0, ak < ATMO ? Math.exp(-ak / 8) : 0, smooth((ak - 2) / 26));
+    }
+  }
+  (stack ? groups.booster : groups.ship).localToWorld(tmpV.copy(engLocal));
   if (boomAge >= 0) { uEng.value.copy(uBoom.value); uFx.value.set(3.4 * Math.exp(-boomAge * 1.2), 0, 0, 0); }
   else {
     uEng.value.copy(tmpV);
-    uFx.value.set(thr * 2.2, stack ? 0 : thr, 0, plasma);
-    uEx.value.w = stack ? thr : flyback ? smooth((flybackT - 3) / 0.6) : 0;
+    uFx.value.set(Math.pow(thr, 1.15) * 2.2, stack ? 0 : thr, 0, plasma);
+    uEx.value.w = stack ? thr : fbThr;
   }
   // the spent booster drops back, swings round and burns for home. (Drawn far
   // larger than the planet's scale, so its distance from the ship is staged)
@@ -1195,13 +1464,14 @@ function poseOrbitSpace(o, dt, now) {
   else if (stack) want.copy(vP).addScaledVector(vNose.set(0, a.nv, -a.nu), -1.4).addScaledVector(rr, 0.3);
   // the higher you are, the more the camera looks down to keep the horizon in view
   else want.copy(vP).addScaledVector(rr, 1.0 - Math.min(1.8, alt * KM * 0.4));
+  stepPan(dt);
   const dist = SPACE_ZOOMS[flyback ? 0 : cam.zoom] * fit * ((stack || flyback) && !map ? 1.35 : 1);
   if (cam.snap) { cam.focus.copy(want); cam.dist = dist; cam.snap = false; }
   cam.focus.lerp(want, 1 - Math.exp(-dt * 6));
   cam.dist += (dist - cam.dist) * (1 - Math.exp(-dt * 2.5));
   if (map) { camOff.set(1, 0.08, 0).normalize(); camera.up.set(0, 1, 0); }
   else { camOff.set(0.94, 0, 0).addScaledVector(rr, 0.13).addScaledVector(tt, -0.34).normalize(); camera.up.copy(rr); }
-  camera.position.copy(cam.focus).addScaledVector(camOff, cam.dist);
+  camera.position.copy(cam.focus).addScaledVector(panDir(camOff, camera.up), cam.dist);
   shakeCamera(dt);
   camera.lookAt(cam.focus);
   setFov(34);
@@ -1258,6 +1528,7 @@ function flyShip(dt) {
 // the booster is back over Starbase: the player lands it
 function startBoosterLanding() {
   boosterRun = "landing";
+  resetPlume();
   game = newGame({ ...BOOSTER_RETURN, tank: boosterTank(orb) }, DIFFICULTY[cur.diff]);
   game.missionKey = "orbit"; game.diffKey = cur.diff; game.booster = true;
   setView("local");
@@ -1280,7 +1551,6 @@ function returnToShip(g) {
   attachBooster();
   groups.booster.visible = false;
   groups.root.visible = true;
-  wreck = null;
   beams.descent.visible = false;
   uAux.value.z = -1;
   uEx.value.w = 0;
@@ -1340,13 +1610,16 @@ function frameOrbit(dt, now, draw = true) {
   orbInfo.warp = orbWarp;
   orbInfo.guide = o.deorbited ? reentryPitch(o) : o.inOrbit ? (o.swept > 200 ? 90 : -90) : guidePitch(o);
   orbInfo.view = view;
+  if (view === "local") poseOrbitLocal(o, dt, now); else poseOrbitSpace(o, dt, now);
   if (o.status === "crashed" && !o.done) {
     o.done = true;
-    endTimer = 2.4;
-    if (view === "local") crashFx(tmpV.set(0, o.boomAt[1] / U, o.boomAt[0] / U).clone(), o.hit, orbitLocal(o).z / U);
-    else crashFx(groups.root.position.clone(), null, 0);
+    endTimer = 2.7;
+    if (view === "local") crashFx(tmpV.set(0, Math.max(0.05, o.boomAt[1] / U), o.boomAt[0] / U).clone(), o.hit, orbitLocal(o).z / U, [0, o.vv * 40, -o.vu * 40]);
+    else crashFx(groups.root.position.clone(), null, 0, [0, 0, 0], true);
+    uEng.value.copy(uBoom.value);
+    uFx.value.set(3.8, 0, view === "local" ? steam : 0, 0);
+    uEx.value.w = 0;
   }
-  if (view === "local") poseOrbitLocal(o, dt, now); else poseOrbitSpace(o, dt, now);
   touch?.setThr(o.lit ? o.thr : 0);
   if (!paused) { if (uAux.value.z >= 0) uAux.value.z += dt; updateShatter(dt); updateTransition(dt); }
   ui.updateOrbit(o, orbInfo);
@@ -1374,7 +1647,6 @@ function coachOrbit(o, info) {
 const comV = new THREE.Vector3();
 function render(t) {
   uTime.value = t;
-  if (wreck) wreck.position.y = -500; // its pose is set afresh every frame
   scene.updateMatrixWorld(true);
   uCam.value.copy(camera.position);
   skyGroup.position.copy(camera.position);
@@ -1393,6 +1665,11 @@ function frameAttract(dt) {
   attractT += dt;
   if (attractT > T_END) attractT = 0;
   const t = attractT, f = flightState(t);
+  if (t < 0.05) { steam = 0; resetPlume(); }
+  const wDeg = plumeState.prevPitch === null ? 0 : wrapDeg(f.pitch - plumeState.prevPitch) / Math.max(dt, 1e-3);
+  const rollW = plumeState.prevPitch === null ? 0 : (f.roll - plumeState.prevRoll) / Math.max(dt, 1e-3);
+  plumeState.prevRoll = f.roll;
+  stepPlume(dt, f.throttle, f.pitch, wDeg, f.vel[1], f.vel[2], 1, 0, rollW);
   comV.fromArray(f.com);
   poseShip(comV.y, comV.z, f.pitch, f.roll);
   setFlaps(f.fwdL, f.fwdR, f.aftL, f.aftR);
@@ -1403,8 +1680,8 @@ function frameAttract(dt) {
   const baseY = groups.root.position.y;
   const target = f.throttle * (1 - smooth((baseY - 0.8) / 4));
   steam = target > steam ? lerp(steam, target, 1 - Math.exp(-dt * 2.5)) : lerp(steam, target, 1 - Math.exp(-dt * 0.35));
-  if (t < 0.05) steam = 0;
-  uFx.value.set(f.throttle * 2.2 * (0.9 + 0.1 * Math.sin(t * 41)), f.throttle, steam, f.plasma);
+  const surgeL = 1 + 0.3 * Math.max(0, plumeState.surge);
+  uFx.value.set(Math.pow(f.throttle, 1.15) * 2.3 * surgeL * (0.9 + 0.1 * Math.sin(t * 41)), f.throttle, steam, f.plasma);
   uAux.value.set(0, CATCH[2], -1, isDay() ? 1 : 0);
   attractCamera(t, comV);
   uFog.value.set(camera.position.distanceTo(comV) + 6, camera.position.distanceTo(comV) + 55);
@@ -1426,8 +1703,11 @@ function frameGame(dt, now, draw = true) {
       physicsStep(g, input, DT);
       acc -= DT;
       if (was === "flying" && g.status !== "flying") {
-        endTimer = g.status === "crashed" ? 2.2 : 1.8;
-        if (g.status === "crashed") crashFx(new THREE.Vector3(0, Math.max(0.05, g.boomAt[1] / U), g.boomAt[0] / U), g.hit, g.z / U, [0, g.vy / U, g.vz / U]);
+        endTimer = g.status === "crashed" ? 2.7 : 1.8;
+        if (g.status === "crashed") {
+          if (g.booster) poseBooster(g, 0); else poseShip(g.y / U, g.z / U, g.pitch, 0);
+          crashFx(new THREE.Vector3(0, Math.max(0.05, g.boomAt[1] / U), g.boomAt[0] / U), g.hit, g.z / U, [0, g.vy / U, g.vz / U]);
+        }
         if (g.status === "caught") { caughtAt = now; ui.toast("CAUGHT!"); }
         if (g.status === "caught" && g.missionKey === "orbit" && !g.booster) {
           // around the world and back into the arms
@@ -1442,23 +1722,24 @@ function frameGame(dt, now, draw = true) {
     for (const ev of g.events.splice(0)) ui.toast({ ignite: "IGNITION", flameout: "FLAMEOUT · NO FUEL" }[ev] || ev);
   }
 
-  // pose
+  // pose (once blown up, the vehicle's groups stay where it crashed while its members fly apart)
   let bounce = 0, roll = 0;
   if (caughtAt >= 0) { const k = now - caughtAt; bounce = -0.018 * Math.exp(-2.6 * k) * Math.sin(k * 9); roll = 1.2 * Math.exp(-0.7 * k) * Math.sin(k * 2.3); }
-  if (g.booster) poseBooster(g, bounce);
-  else poseShip(g.y / U + bounce, g.z / U, g.pitch, roll);
-  // flaps: steering on the glide, folded for the burn
-  flapAnim += ((g.lit || g.grounded ? 1 : 0) - flapAnim) * Math.min(1, dt * 1.5);
-  const steer = g.w / 30;
-  const fwd = lerp(0.22 + 0.3 * steer, 1.25, flapAnim), aft = lerp(0.2 - 0.3 * steer, 1.1, flapAnim);
-  setFlaps(fwd, fwd, aft, aft);
+  if (!shipFreeze) {
+    if (g.booster) poseBooster(g, bounce);
+    else poseShip(g.y / U + bounce, g.z / U, g.pitch, roll);
+    // flaps: steering on the glide, folded for the burn
+    flapAnim += ((g.lit || g.grounded ? 1 : 0) - flapAnim) * Math.min(1, dt * 1.5);
+    const steer = g.w / 30;
+    const fwd = lerp(0.22 + 0.3 * steer, 1.25, flapAnim), aft = lerp(0.2 - 0.3 * steer, 1.1, flapAnim);
+    setFlaps(fwd, fwd, aft, aft);
+  }
   // once the chopsticks have broken, they stay where they broke
   if (!armFreeze) setArms(g.mission.id === "descent" ? g.arms : 0.85, bounce + vehOf(g).armTop - ARM_TOP);
   touch?.setAuto(false);
   touch?.setThr(g.lit ? g.thr : 0);
 
   scene.updateMatrixWorld(true);
-  (g.booster ? groups.booster : groups.ship).localToWorld(tmpV.copy(engLocal));
   const thr = g.lit ? g.thr : 0;
   const speed = Math.hypot(g.vz, g.vy);
   const p = shipPoints(g);
@@ -1467,21 +1748,29 @@ function frameGame(dt, now, draw = true) {
   const target = thr * (1 - smooth((baseU - ground - 0.2) / 4));
   steam = target > steam ? lerp(steam, target, 1 - Math.exp(-dt * 2.5)) : lerp(steam, target, 1 - Math.exp(-dt * 0.35));
   const boomAge = uAux.value.z;
-  if (!paused) { updateShatter(dt); updateTransition(dt); }
+  const altM = Math.max(0, p.base[1]);
+  if (!paused) {
+    stepPlume(dt, boomAge >= 0 ? 0 : thr, g.pitch, g.status === "flying" ? g.w : 0, g.vy / U, g.vz / U, Math.exp(-altM / 8000), smooth((altM - 2500) / 15000));
+    updateShatter(dt);
+    updateTransition(dt);
+  }
+  (g.booster ? groups.booster : groups.ship).localToWorld(tmpV.copy(engLocal));
   setSpaceFade(g.missionKey === "orbit" ? spaceFadeAt(p.base[1] / 1000) : 0);
   if (boomAge >= 0) {
     if (!paused) uAux.value.z += dt;
     uEng.value.copy(uBoom.value);
-    uFx.value.set(3.2 * Math.exp(-boomAge * 1.3), 0, steam, 0);
+    uFx.value.set(3.8 * Math.exp(-boomAge * 1.25) + 0.35 * Math.exp(-boomAge * 0.35), 0, steam, 0);
     uEx.value.w = 0;
   } else {
+    const surgeL = 1 + 0.35 * Math.max(0, plumeState.surge);
     uEng.value.copy(tmpV);
-    uFx.value.set(thr * (g.booster ? 3 : 2.2) * (0.9 + 0.1 * Math.sin(now * 41) * Math.sin(now * 17)), g.booster ? 0 : thr, steam, g.booster ? 0 : smooth((speed - 105) / 50));
+    uFx.value.set(Math.pow(thr, 1.15) * (g.booster ? 3.1 : 2.3) * surgeL * (0.9 + 0.1 * Math.sin(now * 41) * Math.sin(now * 17)), g.booster ? 0 : thr, steam, g.booster ? 0 : smooth((speed - 105) / 50));
     uEx.value.w = g.booster ? thr : 0;
   }
   uAux.value.x = 0; uAux.value.y = p.base[0] / U;
 
-  comV.set(0, g.y / U, g.z / U);
+  if (g.status === "crashed" && g.boomAt) comV.set(0, Math.max(0.35, g.boomAt[1] / U), (g.z * 0.4 + g.boomAt[0] * 0.6) / U);
+  else comV.set(0, g.y / U, g.z / U);
   gameCamera(g, dt, comV);
   const cd = camera.position.distanceTo(comV);
   uFog.value.set(cd + 7, cd + 60);
@@ -1574,7 +1863,7 @@ if (auto && MISSIONS[auto]) startGame(auto, params.get("diff") === "pilot" ? "pi
 // animation frames (which stop when the tab is hidden)
 let vnow = 0;
 const tick = async (seconds, held = {}) => {
-  Object.assign(keys, { burn: false, left: false, right: false, warp: false, steer: 0 }, held);
+  Object.assign(keys, { burn: false, left: false, right: false, warp: false, panUp: false, panDown: false, panLeft: false, panRight: false, steer: 0 }, held);
   const n = Math.max(1, Math.round(seconds * 60));
   const run = (d, draw) => (mode === "menu" ? frameAttract(d) : (orb && !game ? frameOrbit : frameGame)(d, vnow, draw));
   for (let i = 0; i < n; i++) { vnow += 1 / 60; run(1 / 60, i >= n - 1); }
@@ -1584,5 +1873,5 @@ const tick = async (seconds, held = {}) => {
   const g = game;
   return g && { t: +g.t.toFixed(2), z: +g.z.toFixed(1), y: +g.y.toFixed(1), vz: +g.vz.toFixed(1), vy: +g.vy.toFixed(1), pitch: +g.pitch.toFixed(1), thr: +g.thr.toFixed(2), lit: g.lit, fuel: +(g.fuel / g.fuel0).toFixed(2), status: g.status, reason: g.reason };
 };
-window.game = { debug: { groups, uEx, uFx, uAux, camera, scene, shatters, get debris() { return debris; } }, get state() { return game; }, get orbit() { return orb; }, keys, start: startGame, menu: toMenu, get mode() { return mode; }, tick };
+window.game = { debug: { groups, uEx, uFx, uAux, camera, scene, shatters, get debris() { return debris[0] || null; }, debrisList: debris }, get state() { return game; }, get orbit() { return orb; }, keys, start: startGame, menu: toMenu, get mode() { return mode; }, tick };
 requestAnimationFrame(frame);

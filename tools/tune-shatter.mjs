@@ -3,8 +3,8 @@
 // when the toppling part lets go and lands, when everything is at rest, and
 // how far the pieces end up from where they started. Nothing here renders.
 //   node tools/tune-shatter.mjs
-import { buildSite, ARM_Y } from "../src/model.js";
-import { newShatter, stepShatter } from "../src/shatter.js";
+import { buildSite, buildShip, buildBooster, ARM_Y, PAD_A, PAD_B, PAD_R, PAD_TOP, shoreAt, duneHeight } from "../src/model.js";
+import { newShatter, newShipWreck, stepShatter } from "../src/shatter.js";
 
 const site = Object.fromEntries(buildSite().map((d) => [d.name, d]));
 // the arms in world space, as the game has them: hinge at (±0.225, ARM_Y, 0.25), swung open by 0.85 rad about y
@@ -52,3 +52,44 @@ run("chopsticks", ["armL", "armR"], { p: [0, 2.14, 0.62], v: [0, -0.84, 0], blas
 run("high bay", ["bay"], { p: [0, 0.87, -8.55], v: [0, 0.1, 0.32], blast: 0.9, speed: 0.5, topple: 1.0, axis: [0, -9], hinge: 0.45, dir: -1, shock: 0.35 });
 run("high bay, high up", ["bay"], { p: [0, 2.2, -8.55], v: [0, -1, 0.32], blast: 0.9, speed: 0.5, topple: 1.0, axis: [0, -9], hinge: 0.45, dir: -1, shock: 0.35 });
 run("pad B", ["padB"], { p: [0, 0.1, -3.4], v: [0, -1.32, 0], blast: 0.7, speed: 0.5, topple: 0, axis: [0, -3.4], hinge: 0, dir: 1 });
+
+// Starship and Super Heavy wreck simulations across crash scenarios
+const shipParts = buildShip(), boosterPart = buildBooster();
+const floor = (x, z) => (Math.hypot(x, z - PAD_A) < PAD_R || Math.hypot(x, z - PAD_B) < PAD_R ? PAD_TOP : duneHeight(x, z));
+const water = (x, z) => z > shoreAt(x);
+const poseMembers = (parts, y0, z0, pitchDeg, legs = false) => {
+  const th = (pitchDeg * Math.PI) / 180, cs = Math.cos(th), sn = Math.sin(th);
+  const world = ([x, y, z]) => [x, y0 + y * cs - z * sn, z0 + y * sn + z * cs];
+  const out = [];
+  for (const d of parts) {
+    if (d.name === "legs" && !legs) continue;
+    const [ox, oy, oz] = d.pos;
+    for (const m of d.members) {
+      const local = ([x, y, z]) => world([ox + x, oy + y, oz + z]);
+      out.push({ c: local(m.c), pts: m.pts.map(local) });
+    }
+  }
+  return { members: out, base: world([0, 0, 0]), nose: world([0, parts === shipParts ? 1.93 : 2.3, 0]) };
+};
+
+const runWreck = (label, posed, crash) => {
+  const s = newShipWreck(posed.members, { ...crash, base: posed.base, nose: posed.nose, floor, water });
+  const count = (k) => s.state.reduce((n, v) => n + (v === k), 0);
+  const log = [`   at the blast: ${count(1)} blown loose, ${count(2)} in tumbling hulk`];
+  let t = 0;
+  while (s.active && t < 20) {
+    const was = s.phase;
+    stepShatter(s, 1 / 60); t += 1 / 60;
+    if (was !== s.phase) log.push(`   the hulk slams down and breaks apart at ${t.toFixed(2)} s`);
+  }
+  const travel = Array.from({ length: s.n }, (_, m) => Math.hypot(s.pos[m * 3] - s.C0[m * 3], s.pos[m * 3 + 2] - s.C0[m * 3 + 2])).sort((a, b) => a - b);
+  const pct = (f) => travel[Math.min(travel.length - 1, Math.floor(travel.length * f))].toFixed(1);
+  console.log(`${label} (${s.n} members)\n${log.join("\n")}\n   ${s.active ? `STILL MOVING after ${t.toFixed(0)} s` : `at rest at ${t.toFixed(2)} s`}; pieces travel median ${pct(0.5)}, 90% ${pct(0.9)}, farthest ${pct(1)} units`);
+};
+
+console.log("starship & super heavy wrecks");
+runWreck("ship, hard landing on pad B", poseMembers(shipParts, PAD_TOP + 0.07, PAD_B, 6, true), { p: [0, PAD_TOP, PAD_B], v: [0, -0.5, -0.1] });
+runWreck("ship, belly-flop ground slam", poseMembers(shipParts, 0.2, 1.8, -88), { p: [0, 0.05, 0.9], v: [0, -3.4, -0.9] });
+runWreck("ship, mid-air tower hit", poseMembers(shipParts, 1.6, 0.44, -20), { p: [0, 2.2, 0.25], v: [0, -1.2, -0.8] });
+runWreck("ship, splashdown in the Gulf", poseMembers(shipParts, 0.05, 5.2, -15), { p: [0, 0, 5.2], v: [0, -2.0, 0.4] });
+runWreck("booster, hard catch crash", poseMembers([boosterPart], 0.71, 0.62, 4), { p: [0, 0.71, 0.62], v: [0, -0.9, -0.15] });

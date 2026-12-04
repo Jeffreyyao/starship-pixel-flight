@@ -145,9 +145,8 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
   const keys = el("div", "sg sg-panel sg-keys sg-hide", `
     <div><kbd>space</kbd> hold: engines light, throttle up to full · let go: down to off</div>
     <div><kbd>←</kbd><kbd>→</kbd> steer (or press and slide the mouse) · let go to hold the tilt · right-click also burns</div>
-    <div><kbd>F</kbd> time warp: while gliding, faster in orbit</div>
-    <div><kbd>C</kbd> camera · <kbd>-</kbd><kbd>=</kbd> pixels · <kbd>P</kbd> pause</div>
-    <div><kbd>T</kbd> day/night · <kbd>R</kbd> restart · <kbd>esc</kbd> menu</div>`);
+    <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> look around · <kbd>C</kbd> camera · <kbd>F</kbd> time warp</div>
+    <div><kbd>-</kbd><kbd>=</kbd> pixels · <kbd>T</kbd> day/night · <kbd>P</kbd> pause · <kbd>R</kbd> restart · <kbd>esc</kbd> menu</div>`);
   const q = (k) => tel.querySelector(`[data-k="${k}"]`);
   const F = Object.fromEntries(["title", "alt", "vy", "vh", "tilt", "thr", "thrbar", "fuel", "fuelbar", "fuelbox", "tgt", "tgtname", "vylim", "vhlim", "tlim"].map((k) => [k, q(k)]));
 
@@ -176,7 +175,7 @@ export function createUI({ missions, difficulties, time, onTime, onStart, onRetr
         <span>Landscape gives the widest view.</span>
       </div>` : `<div class="sg-legend">
         <span><kbd>space</kbd> hold to burn, up to full thrust · let go: down to off</span><span><kbd>←</kbd><kbd>→</kbd> steer (or press and slide the mouse) · let go to hold the tilt</span>
-        <span><kbd>F</kbd> time warp while gliding, faster in orbit</span><span><kbd>C</kbd> camera distance</span>
+        <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> swing the view round the ship · <kbd>C</kbd> camera distance, resets the view</span><span><kbd>F</kbd> time warp while gliding, faster in orbit</span>
         <span><kbd>P</kbd> pause · <kbd>R</kbd> restart · <kbd>esc</kbd> menu</span><span><kbd>-</kbd><kbd>=</kbd> pixel size · <kbd>T</kbd> day/night</span>
       </div>`}`;
     menu.querySelectorAll("[data-m]").forEach((b) => (b.onclick = () => { pick = b.dataset.m; renderMenu(); }));

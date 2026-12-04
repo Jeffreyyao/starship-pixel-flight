@@ -36,15 +36,23 @@ export const BUILDING = { z: -9.0, hz: 0.45, hx: 0.75, h: 2.6 };
 export const ENGINES = [90, 210, 330].map((a) => [0.058 * Math.cos((a * Math.PI) / 180), 0.058 * Math.sin((a * Math.PI) / 180)]);
 
 const D2R = Math.PI / 180;
+// hull rings cut into ny height bands and nSec sectors (aligned with z = 0 so
+// tiled belly panels and bare-steel leeward panels split cleanly along the seam)
+const hullPanels = (y0, y1, ny, nSec = 6) => (x, y, z) => {
+  const ky = Math.max(0, Math.min(ny - 1, Math.floor(((y - y0) / (y1 - y0)) * ny)));
+  const a = ((Math.atan2(z, x) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  return ky * nSec + Math.min(nSec - 1, Math.floor((a / (2 * Math.PI)) * nSec));
+};
 
 // ---- the ship ---------------------------------------------------------------
 function shipShape() {
   const s = shape();
   const top = 1.28;
-  s.add(cyl(0, 0.08 + (top - 0.08) / 2, 0, R, (top - 0.08) / 2, 0.012), M.steel);
-  // ogive nose: an ellipsoid sharpened by a blended cone
-  s.add(ellipsoid(0, top, 0, R, 0.62, R), M.steel);
-  s.add(cone([0, top + 0.02, 0], [0, 1.93, 0], R * 0.86, 0.03), M.steel, 0.1);
+  s.add(cyl(0, 0.08 + (top - 0.08) / 2, 0, R, (top - 0.08) / 2, 0.012), M.steel, 0, hullPanels(0.08, top, 6, 6));
+  // ogive nose: an ellipsoid sharpened by a blended cone (the tip stays one cap)
+  s.add(ellipsoid(0, top, 0, R, 0.62, R), M.steel, 0, hullPanels(top - 0.05, 1.62, 2, 6));
+  const noseSplit = hullPanels(1.3, 1.72, 2, 4);
+  s.add(cone([0, top + 0.02, 0], [0, 1.93, 0], R * 0.86, 0.03), M.steel, 0.1, (x, y, z) => (y > 1.72 ? 8 : noseSplit(x, y, z)));
   // open aft skirt: the engines sit inside
   s.sub(cyl(0, 0.08, 0, R - 0.014, 0.05, 0.004), M.dark);
   // sea-level Raptors (inner ring) and vacuum Raptors (outer ring)
@@ -63,7 +71,7 @@ function shipShape() {
     s.add(ellipsoid(sx * R * 0.96, 0.3, -0.03, 0.035, 0.21, 0.05), M.steel, 0.02);
     s.add(box(sx * (R + 0.03), PIN_Y, 0.0, 0.035, 0.015, 0.032, 0.006), M.pin);
   }
-  s.add(box(0, 0.75, R * 0.97, 0.022, 0.55, 0.018, 0.008), M.steel);
+  s.add(box(0, 0.75, R * 0.97, 0.022, 0.55, 0.018, 0.008), M.steel, 0, (x, y) => Math.max(0, Math.min(3, Math.floor((y - 0.2) / 0.28))));
   return s;
 }
 
@@ -76,7 +84,7 @@ function flapShape(sx, len, halfH, taper) {
     const u = sx * x / len, v = (y + halfH) / (2 * halfH); // 0..1
     return (v - (1 - taper * u)) * 0.12; // > 0 above the slanted edge
   };
-  return { dist: (x, y, z) => Math.max(s.dist(x, y, z), cut(x, y, z)), mat: () => M.tile };
+  return { dist: (x, y, z) => Math.max(s.dist(x, y, z), cut(x, y, z)), mat: () => M.tile, member: () => 0 };
 }
 
 function shipDetail(m, x, y, z, n) {
@@ -291,15 +299,15 @@ export function buildShip() {
   const F = { y: 1.56, z: -0.03, len: 0.13, halfH: 0.13 };
   const A = { y: 0.3, z: -0.03, len: 0.17, halfH: 0.2 };
   const parts = [
-    { name: "ship", parent: null, pos: [0, 0, 0], ...sampled(shipShape(), [[-0.26, -0.03, -0.24], [0.26, 1.98, 0.24]], SHIP_H, shipDetail) },
+    { name: "ship", parent: null, pos: [0, 0, 0], ...sampled(shipShape(), [[-0.26, -0.03, -0.24], [0.26, 1.98, 0.24]], SHIP_H, shipDetail, true) },
   ];
   for (const [nm, f, taper] of [["fwd", F, 0.55], ["aft", A, 0.3]])
     for (const sx of [-1, 1]) {
       const sh = flapShape(sx, f.len, f.halfH, taper);
       const lo = [sx > 0 ? -0.01 : -f.len - 0.02, -f.halfH - 0.02, -0.03], hi = [sx > 0 ? f.len + 0.02 : 0.01, f.halfH + 0.02, 0.03];
-      parts.push({ name: `${nm}${sx > 0 ? "R" : "L"}`, parent: "ship", pos: [sx * R * 0.98, f.y, f.z], sx, ...sampled(sh, [lo, hi], SHIP_H, flapDetail) });
+      parts.push({ name: `${nm}${sx > 0 ? "R" : "L"}`, parent: "ship", pos: [sx * R * 0.98, f.y, f.z], sx, ...sampled(sh, [lo, hi], SHIP_H, flapDetail, true) });
     }
-  parts.push({ name: "legs", parent: "ship", pos: [0, 0, 0], ...sampled(legsShape(), [[-0.26, -LEG_DROP - 0.03, -0.26], [0.26, 0.26, 0.26]], 0.009, () => [M.tower, 0.5]) });
+  parts.push({ name: "legs", parent: "ship", pos: [0, 0, 0], ...sampled(legsShape(), [[-0.26, -LEG_DROP - 0.03, -0.26], [0.26, 0.26, 0.26]], 0.009, () => [M.tower, 0.5], true) });
   return parts;
 }
 
@@ -308,17 +316,22 @@ export function buildShip() {
 export const BOOSTER_H = 2.3;
 function boosterShape() {
   const s = shape(), Hb = BOOSTER_H;
-  s.add(cyl(0, 0.07 + (Hb - 0.07) / 2, 0, R, (Hb - 0.07) / 2, 0.01), M.steel);
+  s.add(cyl(0, 0.07 + (Hb - 0.07) / 2, 0, R, (Hb - 0.07) / 2, 0.01), M.steel, 0, hullPanels(0.07, Hb - 0.07, 7, 6));
   s.sub(cyl(0, 0.07, 0, R - 0.014, 0.05, 0.004), M.dark); // open skirt
-  // 33 Raptors: 3 in the middle, 10 around them, 20 on the outer ring
+  // 33 Raptors: 3 in the middle, 10 around them, 20 on the outer ring, grouped into 7 engine packs
+  const bells = [];
   const rings = [[3, 0.03, 0], [10, 0.085, 0.3], [20, 0.145, 0.1]];
   for (const [n, rr, a0] of rings)
     for (let k = 0; k < n; k++) {
       const a = a0 + (k / n) * Math.PI * 2, x = Math.cos(a) * rr, z = Math.sin(a) * rr, bell = rr > 0.12 ? 0.016 : 0.019;
-      s.add(cone([x, 0.1, z], [x, 0.0, z], bell * 0.45, bell), M.bell);
+      bells.push(cone([x, 0.1, z], [x, 0.0, z], bell * 0.45, bell));
     }
+  const bellSector = hullPanels(-1, 1, 1, 6);
+  s.bound(0, 0.05, 0, 0.24);
+  s.add((x, y, z) => { let d = 1e9; for (const f of bells) { const v = f(x, y, z); if (v < d) d = v; } return d; }, M.bell, 0, (x, y, z) => (Math.hypot(x, z) < 0.058 ? 6 : bellSector(x, 0, z)));
+  s.bound();
   // the vented hot-staging ring on top, and four grid fins just below it
-  s.add(cyl(0, Hb - 0.035, 0, R + 0.004, 0.035, 0.004), M.tower);
+  s.add(cyl(0, Hb - 0.035, 0, R + 0.004, 0.035, 0.004), M.tower, 0, wedges(0, 0, R + 0.01, 6));
   for (let k = 0; k < 12; k++) {
     const a = (k / 12) * Math.PI * 2;
     s.sub(box(Math.cos(a) * R, Hb - 0.035, Math.sin(a) * R, 0.018, 0.02, 0.018, 0.0), M.dark);
@@ -328,8 +341,8 @@ function boosterShape() {
     s.add(box(cx, Hb - 0.16, cz, x ? 0.06 : 0.075, 0.075, z ? 0.06 : 0.075, 0.004), M.tower);
   }
   // chines (strakes) along the lower body and a pipe run up the side
-  for (const sx of [-1, 1]) s.add(box(sx * (R + 0.012), 0.75, 0, 0.012, 0.6, 0.02, 0.004), M.steel);
-  s.add(box(0, Hb / 2, R * 0.98, 0.022, Hb * 0.42, 0.016, 0.006), M.steel);
+  for (const sx of [-1, 1]) s.add(box(sx * (R + 0.012), 0.75, 0, 0.012, 0.6, 0.02, 0.004), M.steel, 0, (x, y) => Math.max(0, Math.min(2, Math.floor((y - 0.15) / 0.4))));
+  s.add(box(0, Hb / 2, R * 0.98, 0.022, Hb * 0.42, 0.016, 0.006), M.steel, 0, (x, y) => Math.max(0, Math.min(3, Math.floor((y - 0.2) / 0.48))));
   return s;
 }
 function boosterDetail(m, x, y, z) {
@@ -347,18 +360,18 @@ function boosterDetail(m, x, y, z) {
   return [m, 0.5];
 }
 export function buildBooster() {
-  return { name: "booster", parent: null, pos: [0, 0, 0], ...sampled(boosterShape(), [[-0.3, -0.03, -0.3], [0.3, BOOSTER_H + 0.03, 0.3]], SHIP_H * 1.15, boosterDetail) };
+  return { name: "booster", parent: null, pos: [0, 0, 0], ...sampled(boosterShape(), [[-0.3, -0.03, -0.3], [0.3, BOOSTER_H + 0.03, 0.3]], SHIP_H * 1.15, boosterDetail, true) };
 }
 
 // six short landing legs folded out of the skirt (the hop only)
 function legsShape() {
-  const s = shape();
+  const s = shape(), sec = hullPanels(-1, 1, 1, 6);
   for (let k = 0; k < 6; k++) {
     const a = (k / 6) * Math.PI * 2 + Math.PI / 6, c = Math.cos(a), sn = Math.sin(a);
     s.add(cone([c * R * 0.92, 0.22, sn * R * 0.92], [c * (R + 0.05), -LEG_DROP + 0.012, sn * (R + 0.05)], 0.011, 0.009), M.tower);
     s.add(sphere(c * (R + 0.05), -LEG_DROP + 0.012, sn * (R + 0.05), 0.016), M.dark);
   }
-  return s;
+  return { ...s, member: (x, y, z) => sec(x, 0, z) };
 }
 
 // the hop course: start pad, the high bay in the way, target pad
